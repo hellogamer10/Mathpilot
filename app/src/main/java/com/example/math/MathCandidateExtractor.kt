@@ -10,8 +10,8 @@ data class MathCandidate(
 )
 
 /**
- * Extracts and ranks valid mathematical expressions/equations from raw OCR text lines.
- * Supports digits, word arithmetic (e.g. "five time twelve"), and ignores common UI noise.
+ * Extracts and ranks valid mathematical expressions/equations/geometry/calculus problems
+ * from raw OCR text lines while suppressing UI telemetry (clocks, dates, percentages, counters).
  */
 object MathCandidateExtractor {
 
@@ -27,23 +27,28 @@ object MathCandidateExtractor {
         RegexOption.IGNORE_CASE
     )
     private val QUESTION_CUE_PATTERN = Regex(
-        """(?:=|\?|_|☐|□|\bsolve\b|\bwhat\s+is\b|\bcalculate\b|\bfind\b)""",
+        """(?:=|<|>|≤|≥|\?|_|☐|□|\bsolve\b|\bwhat\s+is\b|\bcalculate\b|\bfind\b|\bevaluate\b|\bsimplify\b|\bfactor\b|\bexpand\b)""",
         RegexOption.IGNORE_CASE
     )
     private val WORD_MATH_TRIGGER = Regex(
-        """\b(sum of|difference between|product of|divide\s+.+\s+by|subtract\s+.+\s+from|add\s+.+\s+(?:and|to)|multiply\s+.+\s+by|percent of|%\s+of|times?|plus|minus|divided by|multiplied by|into)\b""",
+        """\b(sum of|difference between|product of|divide\s+.+\s+by|subtract\s+.+\s+from|add\s+.+\s+(?:and|to)|multiply\s+.+\s+by|percent of|%\s+of|times?|plus|minus|divided by|multiplied by|into|hypotenuse|area|perimeter|circumference|volume|surface area|distance|midpoint|slope|integral|derivative|limit|mean|median|mode|variance|ratio|proportion|squared|cubed)\b""",
         RegexOption.IGNORE_CASE
     )
-    private val MATH_OPERATOR_TRIGGER = Regex("""[+\-−–×✕✖⨯＊÷*/^=²³⁴⁵⁶⁷⁸⁹½¼¾]|(?<=[\d)%])\s*[xX]\s*(?=[(\d-])""")
+    private val ADVANCED_FUNC_TRIGGER = Regex(
+        """(?:[√∛∜∫πτ≤≥!|]|d/d[a-z]|\b(?:sin|cos|tan|csc|cosec|sec|cot|asin|acos|atan|log|log10|log2|ln|sqrt|cbrt|det|dot|cross|gcd|lcm|lim|isprime|fib|mod)\b)""",
+        RegexOption.IGNORE_CASE
+    )
+    private val MATH_OPERATOR_TRIGGER = Regex("""[+\-−–×✕✖⨯＊÷*/^=<>≤≥²³⁴⁵⁶⁷⁸⁹½¼¾√∛∜∫!|]|(?<=[\d)%])\s*[xX]\s*(?=[(\d-])""")
     private val HAS_DIGIT = Regex("""\d""")
 
     fun extractBestCandidate(
         lines: List<Pair<String, Rect?>>,
         source: ProblemSource = ProblemSource.SCREEN_SCAN,
         frameWidth: Int = 0,
-        frameHeight: Int = 0
+        frameHeight: Int = 0,
+        angleUnitDegrees: Boolean = true
     ): MathCandidate? {
-        return extractCandidates(lines, source, frameWidth, frameHeight).firstOrNull()
+        return extractCandidates(lines, source, frameWidth, frameHeight, null, angleUnitDegrees).firstOrNull()
     }
 
     fun extractCandidates(
@@ -51,17 +56,19 @@ object MathCandidateExtractor {
         source: ProblemSource = ProblemSource.SCREEN_SCAN,
         frameWidth: Int = 0,
         frameHeight: Int = 0,
-        lineConfidences: Map<String, Float>? = null
+        lineConfidences: Map<String, Float>? = null,
+        angleUnitDegrees: Boolean = true
     ): List<MathCandidate> {
         val candidates = mutableListOf<MathCandidate>()
         val seenNormalized = HashSet<String>()
 
         for ((rawLine, box) in lines) {
             val cleaned = rawLine.trim()
-            if (cleaned.length < 3 || cleaned.length > 180) continue
+            if (cleaned.length < 3 || cleaned.length > 220) continue
             val hasDigits = HAS_DIGIT.containsMatchIn(cleaned)
             val hasWordNumbers = MathNormalizer.containsEnglishNumberWord(cleaned)
-            if (!hasDigits && !hasWordNumbers) continue
+            val hasAdvancedTrigger = ADVANCED_FUNC_TRIGGER.containsMatchIn(cleaned)
+            if (!hasDigits && !hasWordNumbers && !hasAdvancedTrigger) continue
 
             if (TIME_PATTERN.matches(cleaned)) continue
             if (DATE_SLASH_PATTERN.matches(cleaned)) continue
@@ -72,12 +79,10 @@ object MathCandidateExtractor {
 
             val hasOp = MATH_OPERATOR_TRIGGER.containsMatchIn(cleaned)
             val hasWordMath = WORD_MATH_TRIGGER.containsMatchIn(cleaned)
-            if (!hasOp && !hasWordMath) continue
+            if (!hasOp && !hasWordMath && !hasAdvancedTrigger) continue
 
-            // Avoid matching bare standalone numbers/percentages with optional whitespace after sign (e.g. "+ 18", "- 5", "85%")
-            if (!hasWordMath && Regex("""^[+\-−]?\s*\d+(?:\.\d+)?%?$""").matches(cleaned)) continue
+            if (!hasWordMath && !hasAdvancedTrigger && Regex("""^[+\-−]?\s*\d+(?:\.\d+)?%?$""").matches(cleaned)) continue
 
-            // Avoid matching screen quiz counters like "3/10" or "1/5" unless explicitly phrased as a question
             if (source == ProblemSource.SCREEN_SCAN && !QUESTION_CUE_PATTERN.containsMatchIn(cleaned)) {
                 val fracMatch = BARE_FRACTION_COUNTER.matchEntire(cleaned)
                 if (fracMatch != null) {
@@ -87,20 +92,25 @@ object MathCandidateExtractor {
                 }
             }
 
-            val normalized = runCatching { MathNormalizer.normalize(cleaned) }.getOrNull() ?: continue
-            if (!hasSubstantiveMath(normalized, hasWordMath)) continue
-
             val mlKitConfidence = lineConfidences?.get(rawLine)
-            val confidence = estimateConfidence(normalized, mlKitConfidence)
-            val solved = MathEngine.solve(cleaned, source = source, confidence = confidence)
+            val normalizedPreview = runCatching { MathNormalizer.normalize(cleaned, angleUnitDegrees) }.getOrDefault(cleaned)
+            if (!hasWordMath && !hasAdvancedTrigger && !hasSubstantiveMath(normalizedPreview)) continue
+
+            val confidence = estimateConfidence(normalizedPreview, mlKitConfidence)
+            val solved = MathEngine.solve(
+                rawInput = cleaned,
+                source = source,
+                confidence = confidence,
+                angleUnitDegrees = angleUnitDegrees
+            )
             if (solved is MathSolveResult.Success) {
                 var score = 10
                 if (QUESTION_CUE_PATTERN.containsMatchIn(cleaned)) score += 30
                 if (solved.isEquation) score += 25
-                if (hasWordMath) score += 20
-                if (normalized.contains('(') || normalized.contains('^') || normalized.contains('%')) score += 10
+                if (hasWordMath || hasAdvancedTrigger) score += 20
+                if (normalizedPreview.contains('(') || normalizedPreview.contains('^') || normalizedPreview.contains('%')) score += 10
                 if (solved.steps.size >= 3) score += 10
-                if (normalized.count { it.isLetter() } <= 6 || hasWordMath) score += 15
+                if (normalizedPreview.count { it.isLetter() } <= 8 || hasWordMath || hasAdvancedTrigger) score += 15
                 if (UI_LABEL_NOISE.containsMatchIn(cleaned) && !QUESTION_CUE_PATTERN.containsMatchIn(cleaned)) {
                     score -= 40
                 }
@@ -128,21 +138,24 @@ object MathCandidateExtractor {
         return candidates.sortedByDescending { it.score }
     }
 
-    private fun hasSubstantiveMath(normalized: String, hasWordMath: Boolean): Boolean {
-        if (normalized.contains('=')) return true
+    private fun hasSubstantiveMath(normalized: String): Boolean {
+        if (normalized.contains('=') || normalized.contains('<') || normalized.contains('>') || normalized.contains(':')) {
+            return true
+        }
         val tokens = runCatching { MathTokenizer.tokenize(normalized) }.getOrNull() ?: return false
-        val numCount = tokens.count { it is MathToken.NumberLit }
-        return numCount >= 2 || (hasWordMath && numCount >= 2)
+        val numCount = tokens.count { it is MathToken.NumberLit || it is MathToken.Constant }
+        val fnCount = tokens.count { it is MathToken.FunctionName }
+        val factCount = tokens.count { it is MathToken.Factorial }
+        val varCount = tokens.count { it is MathToken.Variable }
+        return numCount >= 2 || fnCount >= 1 || factCount >= 1 || (varCount >= 1 && numCount >= 1)
     }
 
     private fun estimateConfidence(normalizedProblem: String, mlKitConfidence: Float?): Float {
-        // Evaluate cleanliness on the isolated normalized problem rather than penalizing prefix prose
         val noiseChars = normalizedProblem.count {
-            !it.isDigit() && !it.isWhitespace() && it !in "+-−×÷*/^=().,%xXyYzZaAbBnN"
+            !it.isDigit() && !it.isWhitespace() && !it.isLetter() && it !in "+-−×÷*/^=().,%<>|!"
         }
         val structuralConf = (0.97f - (noiseChars * 0.03f)).coerceIn(0.70f, 0.99f)
         return if (mlKitConfidence != null && mlKitConfidence > 0.05f) {
-            // Blend real ML Kit confidence with structural validity, boosting clean math parses
             ((mlKitConfidence * 0.65f) + (structuralConf * 0.35f)).coerceIn(0.65f, 0.99f)
         } else {
             structuralConf

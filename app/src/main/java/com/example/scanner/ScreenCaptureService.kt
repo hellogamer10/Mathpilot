@@ -27,7 +27,7 @@ import com.example.MainActivity
 import com.example.MathPilotApp
 import com.example.R
 import com.example.data.AppSettings
-import com.example.math.MathCandidateExtractor
+import com.example.knowledge.QuizSolverCoordinator
 import com.example.math.ProblemSource
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -239,7 +239,7 @@ class ScreenCaptureService : Service() {
         val reader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2)
         imageReader = reader
         virtualDisplay = projection.createVirtualDisplay(
-            "MathPilotCapture",
+            "QuizPilotCapture",
             width,
             height,
             dpi,
@@ -335,7 +335,7 @@ class ScreenCaptureService : Service() {
     }
 
     /**
-     * Executes one OCR + Math solve + optional Auto-Select cycle.
+     * Executes one OCR + Question/Math solve + optional Auto-Select cycle.
      * @return true if an answer was selected (or transitioning) and scanning should
      * immediately restart from the beginning for the next problem.
      */
@@ -344,11 +344,11 @@ class ScreenCaptureService : Service() {
         if (isPaused && !forceScan) return false
         if (isScanInProgress) return false
 
-        // Do not scan MathPilot's own UI while the user is looking at MathPilot
+        // Do not scan QuizPilot's own UI while the user is looking at QuizPilot
         if (app.scannerSessionRepository.isAppInForeground && !forceScan) {
             app.scannerSessionRepository.updateStatus(
                 ScannerStatus.SCANNING,
-                "Switch to another app to scan math problems on screen."
+                "Switch to another app to scan math or quiz questions on screen."
             )
             return false
         }
@@ -384,13 +384,16 @@ class ScreenCaptureService : Service() {
             }
 
             app.scannerSessionRepository.updateStatus(ScannerStatus.SOLVING)
-            val candidates = withContext(Dispatchers.Default) {
-                MathCandidateExtractor.extractCandidates(
+            val solveDispatcher = if (currentSettings.offlineOnlyMode) Dispatchers.Default else Dispatchers.IO
+            val candidates = withContext(solveDispatcher) {
+                QuizSolverCoordinator.solveFromOcrLines(
                     lines = ocrOutput.lines,
-                    source = ProblemSource.SCREEN_SCAN,
                     frameWidth = ocrOutput.bitmapWidth,
                     frameHeight = ocrOutput.bitmapHeight,
-                    lineConfidences = ocrOutput.lineConfidences
+                    lineConfidences = ocrOutput.lineConfidences,
+                    selectedSubjectOverride = currentSettings.selectedSubject,
+                    offlineOnlyMode = currentSettings.offlineOnlyMode,
+                    angleUnitDegrees = currentSettings.angleUnitDegrees
                 )
             }
 
@@ -399,7 +402,7 @@ class ScreenCaptureService : Service() {
                 val highlights = candidates.map { it.solution.interpretedExpression }
                 val a11yConnected = AccessibilityServiceState.isConnected.value
                 val hintIfNoA11y = if (currentSettings.autoSelectAnswerEnabled && !a11yConnected) {
-                    "Enable \"MathPilot Auto-Select\" in Accessibility settings to tap answers automatically."
+                    "Enable \"QuizPilot Auto-Select\" in Accessibility settings to tap answers automatically."
                 } else {
                     null
                 }

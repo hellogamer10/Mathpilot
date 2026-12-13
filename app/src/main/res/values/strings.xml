@@ -1,6 +1,6 @@
 <resources>
-    <string name="app_name">MathPilot</string>
-    <string name="tagline">Offline Screen Math &amp; Equation Solver</string>
+    <string name="app_name">QuizPilot</string>
+    <string name="tagline">Offline-First Screen Quiz, Math &amp; Knowledge Solver</string>
 
     <!-- Navigation -->
     <string name="nav_home">Home</string>
@@ -10,9 +10,9 @@
 
     <!-- Home -->
     <string name="home_scan_screen">Scan Screen</string>
-    <string name="home_enter_problem">Enter Problem</string>
-    <string name="home_recent_title">Recent Calculations</string>
-    <string name="home_recent_empty">No solved problems yet. Scan your screen or type a math problem to begin.</string>
+    <string name="home_enter_problem">Enter Question</string>
+    <string name="home_recent_title">Recent Solutions</string>
+    <string name="home_recent_empty">No solved questions yet. Scan your screen or enter any math or academic question to begin.</string>
     <string name="home_quick_settings">Quick Controls</string>
     <string name="home_view_all">View All</string>
 
@@ -22,10 +22,10 @@
     <string name="scanner_resume">Resume</string>
     <string name="scanner_stop">Stop</string>
     <string name="scanner_scan_now">Scan Now</string>
-    <string name="scanner_manual_hint">e.g. 2x + 3 = 7, 25% of 200, 3/4 + 1/2</string>
+    <string name="scanner_manual_hint">e.g. x^2 - 9 = 0, √72, d/dx(x^3), V=12V I=3A find R, capital of France</string>
     <string name="scanner_solve_button">Solve</string>
     <string name="scanner_permission_title">Screen Capture &amp; Overlay Permissions</string>
-    <string name="scanner_permission_desc">MathPilot captures your screen only after you approve the Android system prompt. Frames are processed locally on-device and discarded immediately—never saved or uploaded.</string>
+    <string name="scanner_permission_desc">QuizPilot captures your screen only after you approve the Android system prompt. Screenshots are processed locally on-device and discarded immediately—never saved or uploaded.</string>
     <string name="scanner_overlay_grant">Grant Overlay</string>
     <string name="scanner_overlay_granted">Overlay Active Ready</string>
     <string name="scanner_notif_grant">Allow Notifications</string>
@@ -44,9 +44,12 @@
     <!-- Results -->
     <string name="result_title">Solution</string>
     <string name="result_recognised">Recognised Question</string>
-    <string name="result_interpreted">Interpreted Expression</string>
+    <string name="result_interpreted">Interpreted Question</string>
     <string name="result_answer">Answer</string>
-    <string name="result_steps">Step-by-Step Solution</string>
+    <string name="result_explanation">Explanation</string>
+    <string name="result_steps">Supporting Steps &amp; Reasoning</string>
+    <string name="result_sources">Sources &amp; References</string>
+    <string name="result_uncertain_badge">Verification recommended — verify before relying on this result.</string>
     <string name="result_confidence">OCR Confidence</string>
     <string name="result_correct_ocr">Edit / Correct OCR</string>
     <string name="result_recalculate">Recalculate</string>
@@ -55,11 +58,11 @@
     <string name="result_rescan">Rescan</string>
 
     <!-- History -->
-    <string name="history_search_hint">Search problems or answers</string>
+    <string name="history_search_hint">Search questions, subjects, or answers</string>
     <string name="history_clear_all">Clear All</string>
-    <string name="history_clear_confirm_title">Clear calculation history?</string>
-    <string name="history_clear_confirm_body">This removes all saved expressions and step-by-step explanations from local storage.</string>
-    <string name="history_empty">Your solved math history will appear here.</string>
+    <string name="history_clear_confirm_title">Clear solved history?</string>
+    <string name="history_clear_confirm_body">This removes all saved questions, calculations, and explanations from local storage.</string>
+    <string name="history_empty">Your solved math and quiz history will appear here.</string>
 
     <!-- Settings -->
     <string name="settings_theme">Appearance</string>
@@ -67,21 +70,26 @@
     <string name="settings_overlay">Floating Overlay</string>
     <string name="settings_haptics">Haptic Feedback</string>
     <string name="settings_history">History Storage</string>
-    <string name="settings_privacy_title">Offline Privacy Guarantee</string>
-    <string name="settings_privacy_body">100% offline. No internet permission is declared in AndroidManifest.xml. Screenshots are analyzed in memory using bundled ML Kit OCR and immediately released.</string>
-    <string name="settings_about_title">About MathPilot</string>
-    <string name="settings_about_body">MathPilot v1.0 • Native Kotlin Engine • Engineered for Android 10–16 and 2 GB RAM devices.</string>
+    <string name="settings_knowledge_title">Solver &amp; Knowledge Mode</string>
+    <string name="settings_offline_toggle">Offline-Only Mode (Disable All Networking)</string>
+    <string name="settings_offline_sub">Solve math and built-in subjects strictly offline without querying Wikipedia/Wikidata.</string>
+    <string name="settings_trig_degrees_toggle">Trigonometry in Degrees (°)</string>
+    <string name="settings_trig_degrees_sub">Use degrees for sin/cos/tan unless radians are explicitly specified.</string>
+    <string name="settings_privacy_title">Offline-First Privacy Guarantee</string>
+    <string name="settings_privacy_body">Screenshots stay 100% on-device in memory, processed by bundled ML Kit OCR and immediately released. Math and built-in subjects run completely offline. Only when Offline-Only Mode is turned off does QuizPilot send text-only question queries (never screenshots) to key-free public Wikipedia/Wikidata APIs with source citations.</string>
+    <string name="settings_about_title">About QuizPilot</string>
+    <string name="settings_about_body">QuizPilot v2.0 • Native Kotlin Symbolic Math &amp; Multi-Subject Quiz Engine • Built for Android 10–16 and 2 GB RAM devices.</string>
 
     <!-- Foreground Service Notification -->
-    <string name="fgs_channel_name">MathPilot Screen Scanner</string>
-    <string name="fgs_channel_desc">Active while screen math scanning is enabled</string>
-    <string name="fgs_notif_title">MathPilot Scanner Active</string>
-    <string name="fgs_notif_text">Scanning screen every %1$ds • Local offline OCR</string>
-    <string name="fgs_notif_paused">MathPilot Scanner Paused</string>
+    <string name="fgs_channel_name">QuizPilot Screen Scanner</string>
+    <string name="fgs_channel_desc">Active while screen question scanning is enabled</string>
+    <string name="fgs_notif_title">QuizPilot Scanner Active</string>
+    <string name="fgs_notif_text">Scanning screen every %1$ds • Local on-device OCR</string>
+    <string name="fgs_notif_paused">QuizPilot Scanner Paused</string>
 
     <!-- Accessibility Auto-Select -->
-    <string name="accessibility_service_label">MathPilot Auto-Select</string>
-    <string name="accessibility_service_description">Allows MathPilot to tap the matching solved answer choice on your screen when Auto-Select is enabled. MathPilot never reads passwords or transmits screen data.</string>
+    <string name="accessibility_service_label">QuizPilot Auto-Select</string>
+    <string name="accessibility_service_description">Allows QuizPilot to tap the matching solved answer choice on your screen when Auto-Select is enabled. QuizPilot never reads passwords or transmits screen data.</string>
     <string name="scanner_accessibility_grant">Enable Auto-Select</string>
     <string name="scanner_accessibility_ready">Auto-Select Ready</string>
     <string name="settings_auto_select_title">Auto-Select &amp; Continuous Solve</string>

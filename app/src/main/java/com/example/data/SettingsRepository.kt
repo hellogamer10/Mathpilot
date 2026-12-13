@@ -6,10 +6,12 @@ import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import com.example.math.SubjectCategory
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 
-private val Context.mathPilotDataStore by preferencesDataStore(name = "mathpilot_settings")
+// Keep DataStore file name stable so upgrading from MathPilot preserves user settings.
+private val Context.quizPilotDataStore by preferencesDataStore(name = "mathpilot_settings")
 
 class SettingsRepository(private val context: Context) {
 
@@ -21,11 +23,16 @@ class SettingsRepository(private val context: Context) {
         val SAVE_HISTORY = booleanPreferencesKey("save_history")
         val AUTO_SELECT_ANSWER = booleanPreferencesKey("auto_select_answer")
         val AUTO_CALC_FROM_START = booleanPreferencesKey("auto_calc_from_start")
+        val OFFLINE_ONLY_MODE = booleanPreferencesKey("offline_only_mode")
+        val ANGLE_UNIT_DEGREES = booleanPreferencesKey("angle_unit_degrees")
+        val SELECTED_SUBJECT = stringPreferencesKey("selected_subject")
     }
 
-    val settingsFlow: Flow<AppSettings> = context.mathPilotDataStore.data.map { prefs ->
+    val settingsFlow: Flow<AppSettings> = context.quizPilotDataStore.data.map { prefs ->
         val themeStr = prefs[Keys.THEME_MODE] ?: ThemeMode.DARK.name
         val theme = runCatching { ThemeMode.valueOf(themeStr) }.getOrDefault(ThemeMode.DARK)
+        val subjStr = prefs[Keys.SELECTED_SUBJECT] ?: SubjectCategory.AUTO.name
+        val subject = runCatching { SubjectCategory.valueOf(subjStr) }.getOrDefault(SubjectCategory.AUTO)
         AppSettings(
             themeMode = theme,
             scanIntervalSeconds = (prefs[Keys.SCAN_INTERVAL] ?: 5).coerceIn(2, 30),
@@ -33,35 +40,50 @@ class SettingsRepository(private val context: Context) {
             hapticFeedbackEnabled = prefs[Keys.HAPTIC_ENABLED] ?: true,
             saveHistoryEnabled = prefs[Keys.SAVE_HISTORY] ?: true,
             autoSelectAnswerEnabled = prefs[Keys.AUTO_SELECT_ANSWER] ?: true,
-            autoCalculateFromStart = prefs[Keys.AUTO_CALC_FROM_START] ?: true
+            autoCalculateFromStart = prefs[Keys.AUTO_CALC_FROM_START] ?: true,
+            offlineOnlyMode = prefs[Keys.OFFLINE_ONLY_MODE] ?: false,
+            angleUnitDegrees = prefs[Keys.ANGLE_UNIT_DEGREES] ?: true,
+            selectedSubject = subject
         )
     }
 
     suspend fun setThemeMode(mode: ThemeMode) {
-        context.mathPilotDataStore.edit { it[Keys.THEME_MODE] = mode.name }
+        context.quizPilotDataStore.edit { it[Keys.THEME_MODE] = mode.name }
     }
 
     suspend fun setScanIntervalSeconds(seconds: Int) {
-        context.mathPilotDataStore.edit { it[Keys.SCAN_INTERVAL] = seconds.coerceIn(2, 30) }
+        context.quizPilotDataStore.edit { it[Keys.SCAN_INTERVAL] = seconds.coerceIn(2, 30) }
     }
 
     suspend fun setOverlayEnabled(enabled: Boolean) {
-        context.mathPilotDataStore.edit { it[Keys.OVERLAY_ENABLED] = enabled }
+        context.quizPilotDataStore.edit { it[Keys.OVERLAY_ENABLED] = enabled }
     }
 
     suspend fun setHapticFeedbackEnabled(enabled: Boolean) {
-        context.mathPilotDataStore.edit { it[Keys.HAPTIC_ENABLED] = enabled }
+        context.quizPilotDataStore.edit { it[Keys.HAPTIC_ENABLED] = enabled }
     }
 
     suspend fun setSaveHistoryEnabled(enabled: Boolean) {
-        context.mathPilotDataStore.edit { it[Keys.SAVE_HISTORY] = enabled }
+        context.quizPilotDataStore.edit { it[Keys.SAVE_HISTORY] = enabled }
     }
 
     suspend fun setAutoSelectAnswerEnabled(enabled: Boolean) {
-        context.mathPilotDataStore.edit { it[Keys.AUTO_SELECT_ANSWER] = enabled }
+        context.quizPilotDataStore.edit { it[Keys.AUTO_SELECT_ANSWER] = enabled }
     }
 
     suspend fun setAutoCalculateFromStart(enabled: Boolean) {
-        context.mathPilotDataStore.edit { it[Keys.AUTO_CALC_FROM_START] = enabled }
+        context.quizPilotDataStore.edit { it[Keys.AUTO_CALC_FROM_START] = enabled }
+    }
+
+    suspend fun setOfflineOnlyMode(enabled: Boolean) {
+        context.quizPilotDataStore.edit { it[Keys.OFFLINE_ONLY_MODE] = enabled }
+    }
+
+    suspend fun setAngleUnitDegrees(degrees: Boolean) {
+        context.quizPilotDataStore.edit { it[Keys.ANGLE_UNIT_DEGREES] = degrees }
+    }
+
+    suspend fun setSelectedSubject(subject: SubjectCategory) {
+        context.quizPilotDataStore.edit { it[Keys.SELECTED_SUBJECT] = subject.name }
     }
 }

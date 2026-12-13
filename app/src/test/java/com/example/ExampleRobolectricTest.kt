@@ -49,7 +49,7 @@ class ExampleRobolectricTest {
     @Test
     fun `app name and manifest permissions and FGS configuration are valid`() {
         val context = ApplicationProvider.getApplicationContext<Context>()
-        assertEquals("MathPilot", context.getString(R.string.app_name))
+        assertEquals("QuizPilot", context.getString(R.string.app_name))
 
         val pkgInfo = context.packageManager.getPackageInfo(
             context.packageName,
@@ -178,6 +178,15 @@ class ExampleRobolectricTest {
         assertEquals("41", repo.snapshot.value.lastSelectedAnswer)
         assertTrue(repo.snapshot.value.detectedHighlights.isEmpty())
         assertEquals(null, repo.snapshot.value.latestResult)
+
+        // Verify stacked vertical OCR fraction reconstruction
+        val stacked = listOf(
+            "3" to Rect(200, 300, 240, 340),
+            "—" to Rect(190, 346, 250, 354),
+            "4" to Rect(200, 360, 240, 400)
+        )
+        val stackedRes = FrameOcrProcessor.extractStackedFractions(stacked)
+        assertTrue(stackedRes.any { it.first == "((3)/(4))" })
     }
 
     @Test
@@ -219,5 +228,10 @@ class ExampleRobolectricTest {
         composeTestRule.waitForIdle()
         composeTestRule.onNodeWithTag("settings_auto_select_switch").performScrollTo().assertIsDisplayed()
         composeTestRule.onNodeWithTag("settings_calc_from_start_switch").performScrollTo().assertIsDisplayed()
+
+        composeTestRule.onNodeWithTag("settings_list").performScrollToIndex(5)
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("settings_offline_only_switch").performScrollTo().assertIsDisplayed()
+        composeTestRule.onNodeWithTag("settings_trig_degrees_switch").performScrollTo().assertIsDisplayed()
     }
 }

@@ -7,7 +7,9 @@ import android.content.Context
 import android.content.Intent
 import android.graphics.Color
 import android.graphics.PixelFormat
+import android.graphics.Rect
 import android.graphics.drawable.GradientDrawable
+import android.os.Build
 import android.provider.Settings
 import android.text.TextUtils
 import android.util.TypedValue
@@ -25,20 +27,18 @@ import android.widget.Toast
 import com.example.MainActivity
 import com.example.R
 import com.example.math.MathSolveResult
+import com.example.math.SubjectCategory
 import kotlin.math.abs
 
 /**
- * Compact, horizontal, draggable floating overlay built with native Android Views
+ * Compact, horizontal, freely movable floating overlay built with native Android Views
  * instead of a second ComposeView/Recomposer to save ~15-25 MB RAM on 2 GB devices.
  *
  * Includes:
- * - MathPilot icon
- * - Live scanner status dot + short status label
- * - Scan Now button
- * - Pause / Resume button
- * - Open Application button
- * - Close Overlay button
- * - Attached compact answer pill showing solved expression & answer with Copy & Open actions
+ * - Drag-anywhere support across the entire overlay bar + answer pill (intercepts drag
+ *   motion above touchSlop without interfering with normal button taps) + safe screen clamping.
+ * - QuizPilot icon, live status dot & label, Scan Now, Pause/Resume, Open QuizPilot, Close
+ * - Attached compact answer pill showing subject, solved question & answer with Copy & Open.
  */
 internal class FloatingOverlayController(
     private val context: Context,
@@ -75,7 +75,20 @@ internal class FloatingOverlayController(
         val density = context.resources.displayMetrics.density
         fun dp(v: Int): Int = (v * density).toInt()
 
-        val container = LinearLayout(context).apply {
+        val params = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            x = dp(16)
+            y = dp(96)
+        }
+
+        val container = DraggableOverlayContainer(context, params).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.START
         }
@@ -94,7 +107,7 @@ internal class FloatingOverlayController(
             elevation = dp(4).toFloat()
         }
 
-        // 1. MathPilot Icon (drag handle)
+        // 1. QuizPilot Icon (visual drag handle)
         val iconView = ImageView(context).apply {
             setImageResource(R.drawable.img_mathpilot_icon_1797164440217)
             contentDescription = context.getString(R.string.app_name)
@@ -159,10 +172,10 @@ internal class FloatingOverlayController(
         pauseBtn = pauseButton
         bar.addView(pauseButton)
 
-        // 5. Open App button
+        // 5. Open QuizPilot button
         val openButton = createIconButton(
             resId = android.R.drawable.ic_menu_view,
-            contentDesc = "Open MathPilot",
+            contentDesc = "Open QuizPilot",
             tintColor = Color.parseColor("#8B7BFF"),
             sizePx = dp(34)
         ) { view ->
@@ -185,7 +198,7 @@ internal class FloatingOverlayController(
 
         container.addView(bar)
 
-        // Compact Answer Pill (hidden until a problem is solved)
+        // Compact Answer Pill (hidden until a question is solved)
         val pill = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -219,14 +232,14 @@ internal class FloatingOverlayController(
             setTextColor(Color.parseColor("#94A3B8"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
             maxLines = 1
-            maxWidth = dp(200)
+            maxWidth = dp(215)
             ellipsize = TextUtils.TruncateAt.END
         }
         val ansTxt = TextView(context).apply {
             setTextColor(Color.parseColor("#34D399"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
             maxLines = 1
-            maxWidth = dp(200)
+            maxWidth = dp(215)
             ellipsize = TextUtils.TruncateAt.END
         }
         pillExprText = exprTxt
@@ -260,57 +273,6 @@ internal class FloatingOverlayController(
         pillContainer = pill
         container.addView(pill)
 
-        val params = WindowManager.LayoutParams(
-            WindowManager.LayoutParams.WRAP_CONTENT,
-            WindowManager.LayoutParams.WRAP_CONTENT,
-            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
-            PixelFormat.TRANSLUCENT
-        ).apply {
-            gravity = Gravity.TOP or Gravity.START
-            x = dp(16)
-            y = dp(96)
-        }
-
-        // Smooth drag handling on the bar without blocking button clicks
-        val touchSlop = ViewConfiguration.get(context).scaledTouchSlop
-        var initialX = 0
-        var initialY = 0
-        var initialTouchX = 0f
-        var initialTouchY = 0f
-        var isDragging = false
-
-        bar.setOnTouchListener { _, event ->
-            when (event.actionMasked) {
-                MotionEvent.ACTION_DOWN -> {
-                    initialX = params.x
-                    initialY = params.y
-                    initialTouchX = event.rawX
-                    initialTouchY = event.rawY
-                    isDragging = false
-                    false
-                }
-                MotionEvent.ACTION_MOVE -> {
-                    val dx = (event.rawX - initialTouchX).toInt()
-                    val dy = (event.rawY - initialTouchY).toInt()
-                    if (!isDragging && (abs(dx) > touchSlop || abs(dy) > touchSlop)) {
-                        isDragging = true
-                    }
-                    if (isDragging) {
-                        params.x = initialX + dx
-                        params.y = initialY + dy
-                        runCatching { windowManager.updateViewLayout(container, params) }
-                        true
-                    } else {
-                        false
-                    }
-                }
-                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> isDragging
-                else -> false
-            }
-        }
-
         return try {
             windowManager.addView(container, params)
             rootContainer = container
@@ -321,12 +283,98 @@ internal class FloatingOverlayController(
         }
     }
 
-    fun getOverlayBoundsOnScreen(): android.graphics.Rect? {
+    /**
+     * Intercepts drag gestures anywhere across the overlay (even if a finger starts on a child button)
+     * once pointer travel exceeds [ViewConfiguration.getScaledTouchSlop], while preserving normal taps.
+     */
+    private inner class DraggableOverlayContainer(
+        ctx: Context,
+        private val params: WindowManager.LayoutParams
+    ) : LinearLayout(ctx) {
+        private val touchSlop = ViewConfiguration.get(ctx).scaledTouchSlop
+        private var initialX = 0
+        private var initialY = 0
+        private var initialTouchX = 0f
+        private var initialTouchY = 0f
+        private var isDragging = false
+
+        override fun onInterceptTouchEvent(ev: MotionEvent): Boolean {
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    initialX = params.x
+                    initialY = params.y
+                    initialTouchX = ev.rawX
+                    initialTouchY = ev.rawY
+                    isDragging = false
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val dx = (ev.rawX - initialTouchX).toInt()
+                    val dy = (ev.rawY - initialTouchY).toInt()
+                    if (abs(dx) > touchSlop || abs(dy) > touchSlop) {
+                        isDragging = true
+                        return true
+                    }
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    isDragging = false
+                }
+            }
+            return false
+        }
+
+        @SuppressLint("ClickableViewAccessibility")
+        override fun onTouchEvent(event: MotionEvent): Boolean {
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    initialX = params.x
+                    initialY = params.y
+                    initialTouchX = event.rawX
+                    initialTouchY = event.rawY
+                    isDragging = false
+                    return true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val dx = (event.rawX - initialTouchX).toInt()
+                    val dy = (event.rawY - initialTouchY).toInt()
+                    if (!isDragging && (abs(dx) > touchSlop || abs(dy) > touchSlop)) {
+                        isDragging = true
+                    }
+                    if (isDragging) {
+                        val (maxW, maxH) = getScreenBounds()
+                        val viewW = width.coerceAtLeast(1)
+                        val viewH = height.coerceAtLeast(1)
+                        params.x = (initialX + dx).coerceIn(0, (maxW - viewW).coerceAtLeast(0))
+                        params.y = (initialY + dy).coerceIn(0, (maxH - viewH).coerceAtLeast(0))
+                        runCatching { windowManager.updateViewLayout(this, params) }
+                        return true
+                    }
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    val wasDragging = isDragging
+                    isDragging = false
+                    return wasDragging
+                }
+            }
+            return super.onTouchEvent(event)
+        }
+    }
+
+    private fun getScreenBounds(): Pair<Int, Int> {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val b = windowManager.currentWindowMetrics.bounds
+            b.width().coerceAtLeast(1) to b.height().coerceAtLeast(1)
+        } else {
+            val dm = context.resources.displayMetrics
+            dm.widthPixels.coerceAtLeast(1) to dm.heightPixels.coerceAtLeast(1)
+        }
+    }
+
+    fun getOverlayBoundsOnScreen(): Rect? {
         val view = rootContainer ?: return null
         if (view.width <= 0 || view.height <= 0) return null
         val loc = IntArray(2)
         view.getLocationOnScreen(loc)
-        return android.graphics.Rect(loc[0], loc[1], loc[0] + view.width, loc[1] + view.height)
+        return Rect(loc[0], loc[1], loc[0] + view.width, loc[1] + view.height)
     }
 
     fun getOverlayBoundsInBitmap(
@@ -334,13 +382,13 @@ internal class FloatingOverlayController(
         bitmapHeight: Int,
         screenWidth: Int,
         screenHeight: Int
-    ): android.graphics.Rect? {
+    ): Rect? {
         if (bitmapWidth <= 0 || bitmapHeight <= 0 || screenWidth <= 0 || screenHeight <= 0) return null
         val screenRect = getOverlayBoundsOnScreen() ?: return null
         val scaleX = bitmapWidth.toFloat() / screenWidth.toFloat()
         val scaleY = bitmapHeight.toFloat() / screenHeight.toFloat()
         val pad = 8
-        return android.graphics.Rect(
+        return Rect(
             ((screenRect.left * scaleX).toInt() - pad).coerceAtLeast(0),
             ((screenRect.top * scaleY).toInt() - pad).coerceAtLeast(0),
             ((screenRect.right * scaleX).toInt() + pad).coerceAtMost(bitmapWidth),
@@ -357,7 +405,7 @@ internal class FloatingOverlayController(
             ScannerStatus.RECOGNISING -> context.getString(R.string.status_recognising)
             ScannerStatus.SOLVING -> context.getString(R.string.status_solving)
             ScannerStatus.RESULT_FOUND -> context.getString(R.string.status_result_found)
-            ScannerStatus.NO_QUESTION_DETECTED -> "No math"
+            ScannerStatus.NO_QUESTION_DETECTED -> "No question"
             ScannerStatus.RECOGNITION_FAILED -> "Scan err"
             ScannerStatus.PAUSED -> context.getString(R.string.status_paused)
         }
@@ -390,7 +438,10 @@ internal class FloatingOverlayController(
 
     private fun showAnswerPill(result: MathSolveResult.Success) {
         currentAnswerForCopy = result.answer
-        pillExprText?.text = result.interpretedExpression
+        val subjTag = if (result.subject != SubjectCategory.MATHEMATICS && result.subject != SubjectCategory.AUTO) {
+            "[${result.subject.displayName}] "
+        } else ""
+        pillExprText?.text = "$subjTag${result.interpretedExpression}"
         pillAnswerText?.text = "= ${result.answer}"
         pillContainer?.visibility = View.VISIBLE
     }
@@ -398,7 +449,7 @@ internal class FloatingOverlayController(
     private fun copyCurrentAnswer() {
         val text = currentAnswerForCopy ?: return
         val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-        cm.setPrimaryClip(ClipData.newPlainText("MathPilot Answer", text))
+        cm.setPrimaryClip(ClipData.newPlainText("QuizPilot Answer", text))
         Toast.makeText(context, context.getString(R.string.result_copied), Toast.LENGTH_SHORT).show()
     }
 

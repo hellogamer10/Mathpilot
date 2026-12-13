@@ -24,16 +24,39 @@ class MathEngineTest {
     }
 
     @Test
-    fun `fractions percentages and exponents`() {
+    fun `fractions mixed fractions percentages ratios and exponents`() {
         val frac = MathEngine.solve("3/4 + 1/2") as MathSolveResult.Success
         assertEquals("5/4 (1.25)", frac.answer)
         assertEquals("5/4", frac.exactFraction)
 
+        assertSolved("1 3/4 + 1/4", "2")
         assertSolved("25% of 200", "50")
         assertSolved("150 + 20%", "180")
         assertSolved("5³", "125")
         assertSolved("2^3^2", "512")
+        assertSolved("2^10", "1024")
         assertSolved("½ + ¼", "3/4 (0.75)")
+        assertSolved("2:5 = x:20", "x = 8")
+        assertSolved("divide 100 in ratio 2:3", "40 : 60")
+    }
+
+    @Test
+    fun `scientific notation complex numbers and radicals with AST scoping`() {
+        assertSolved("1.5e3 * 2", "3000")
+        assertSolved("(2 + 3i) * (1 - 4i)", "14 - 5i")
+        assertSolved("√25", "5")
+        assertSolved("∛125", "5")
+        assertSolved("⁴√81", "3")
+        assertSolved("√(16 + 9)", "5")
+        assertSolved("√16 + 9", "13")
+        assertSolved("√(x + 5)", "√(x + 5)")
+        assertSolved("(a^2*b^3)^(1/2)", "ab√b")
+
+        val surd = MathEngine.solve("√72") as MathSolveResult.Success
+        assertTrue(surd.answer.startsWith("6√2"))
+
+        val rationalised = MathEngine.solve("1/√2") as MathSolveResult.Success
+        assertTrue(rationalised.answer.startsWith("√2/2"))
     }
 
     @Test
@@ -47,13 +70,56 @@ class MathEngineTest {
     }
 
     @Test
-    fun `linear equation solver`() {
+    fun `linear quadratic cubic simultaneous inequalities absolute value and log exp equations`() {
         assertSolved("2x + 3 = 7", "x = 2")
         assertSolved("3(x - 2) = 9", "x = 5")
         assertSolved("2x + 5 = x + 9", "x = 4")
         assertSolved("-2x + 10 = 4", "x = 3")
         assertSolved("2x + 1 = 2x + 1", "Infinite solutions")
         assertSolved("2x + 1 = 2x + 5", "No solution")
+
+        assertSolved("x^2 = 9", "x = 3, x = -3")
+        assertSolved("x^2 - 5x + 6 = 0", "x = 3, x = 2")
+        assertSolved("x^3 - 6x^2 + 11x - 6 = 0", "x = 1, x = 3, x = 2")
+        assertSolved("2x + y = 5; x - y = 1", "x = 2, y = 1")
+        assertSolved("-2x + 4 < 10", "x > -3")
+        assertSolved("|2x - 3| = 5", "x = 4 or x = -1")
+        assertSolved("log10(x) = 2", "x = 100")
+        assertSolved("2^x = 16", "x = 4")
+    }
+
+    @Test
+    fun `polynomial expansion and factorisation`() {
+        assertSolved("(x + 2) * (x + 3)", "x^2 + 5x + 6")
+        assertSolved("factor x^2 - 9", "(x - 3)(x + 3)")
+    }
+
+    @Test
+    fun `geometry coordinate geometry and trigonometry`() {
+        assertSolved("distance between (0, 0) and (3, 4)", "5")
+        assertSolved("midpoint of (2, 4) and (6, 8)", "(4, 6)")
+        assertSolved("triangle angles 50 and 60 find third", "70°")
+        assertSolved("hypotenuse of 6 and 8", "10")
+        assertSolved("sin(30)", "0.5")
+        assertSolved("sin^2(x) + cos^2(x)", "1")
+
+        val trigRad = MathEngine.solve("cos(0)", angleUnitDegrees = false) as MathSolveResult.Success
+        assertEquals("1", trigRad.answer)
+    }
+
+    @Test
+    fun `calculus matrices vectors statistics number theory and sequences`() {
+        assertSolved("d/dx(x^3 + 2x)", "3x^2 + 2")
+        assertSolved("integrate(3x^2)", "x^3 + C")
+        assertSolved("integral from 0 to 2 of x^2 dx", "2.666667")
+        assertSolved("lim x->2 (x^2 - 4)/(x - 2)", "4")
+        assertSolved("det([[1,2],[3,4]])", "-2")
+        assertSolved("dot([1,2,3],[4,5,6])", "32")
+        assertSolved("mag([3,4])", "5")
+        assertSolved("mean(2, 4, 6, 8)", "5")
+        assertSolved("isprime(29)", "Prime")
+        assertSolved("primefactors(60)", "2 × 2 × 3 × 5")
+        assertSolved("2, 5, 8, 11, ...", "14")
     }
 
     @Test
@@ -63,9 +129,6 @@ class MathEngineTest {
 
         val malformed = MathEngine.solve("(5 + 3")
         assertTrue(malformed is MathSolveResult.Failure)
-
-        val quadratic = MathEngine.solve("x^2 = 9")
-        assertTrue(quadratic is MathSolveResult.Failure)
 
         val multiVar = MathEngine.solve("x + y = 5")
         assertTrue(multiVar is MathSolveResult.Failure)

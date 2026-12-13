@@ -22,6 +22,6 @@ dependencyResolutionManagement {
   }
 }
 
-rootProject.name = "MathPilot"
+rootProject.name = "QuizPilot"
 
 include(":app")

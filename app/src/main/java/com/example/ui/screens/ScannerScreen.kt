@@ -29,6 +29,8 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -46,6 +48,7 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.math.MathSolveResult
+import com.example.math.SubjectCategory
 import com.example.scanner.ScannerUiSnapshot
 import com.example.ui.components.MathResultCard
 import com.example.ui.components.QuickMathKeypadRow
@@ -63,6 +66,10 @@ fun ScannerScreen(
     hasAccessibilityPermission: Boolean,
     autoSelectEnabled: Boolean,
     scanIntervalSeconds: Int,
+    selectedSubject: SubjectCategory = SubjectCategory.AUTO,
+    offlineOnlyMode: Boolean = false,
+    isSolving: Boolean = false,
+    onSelectSubject: (SubjectCategory) -> Unit = {},
     onStartScanning: () -> Unit,
     onPauseResume: () -> Unit,
     onStopScanning: () -> Unit,
@@ -275,16 +282,46 @@ fun ScannerScreen(
                         modifier = Modifier.padding(16.dp),
                         verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
-                        Text(
-                            text = "Manual Expression & Word Problem Solver",
-                            style = MaterialTheme.typography.titleMedium,
-                            color = MaterialTheme.colorScheme.onSurface
-                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "Question & Math Solver",
+                                style = MaterialTheme.typography.titleMedium,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                text = if (offlineOnlyMode) "Offline" else "Offline + Wiki",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            SubjectCategory.entries.forEach { subj ->
+                                FilterChip(
+                                    selected = selectedSubject == subj,
+                                    onClick = { onSelectSubject(subj) },
+                                    label = { Text(subj.displayName) },
+                                    modifier = Modifier
+                                        .defaultMinSize(minHeight = 40.dp)
+                                        .testTag("subject_chip_${subj.name.lowercase()}")
+                                )
+                            }
+                        }
+
                         OutlinedTextField(
                             value = manualInput,
                             onValueChange = onManualInputChange,
                             placeholder = { Text(stringResource(R.string.scanner_manual_hint)) },
-                            singleLine = true,
+                            maxLines = 4,
                             isError = manualError != null,
                             trailingIcon = {
                                 if (manualInput.isNotEmpty()) {
@@ -319,19 +356,28 @@ fun ScannerScreen(
 
                         Button(
                             onClick = onSolveManual,
+                            enabled = !isSolving,
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .defaultMinSize(minHeight = 48.dp)
                                 .testTag("scanner_solve_button"),
                             shape = MaterialTheme.shapes.medium
                         ) {
-                            Icon(
-                                painter = painterResource(id = R.drawable.ic_calculate),
-                                contentDescription = null,
-                                modifier = Modifier.size(18.dp)
-                            )
+                            if (isSolving) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(18.dp),
+                                    strokeWidth = 2.dp,
+                                    color = MaterialTheme.colorScheme.onPrimary
+                                )
+                            } else {
+                                Icon(
+                                    painter = painterResource(id = R.drawable.ic_calculate),
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
                             Spacer(modifier = Modifier.width(8.dp))
-                            Text(stringResource(R.string.scanner_solve_button))
+                            Text(if (isSolving) "Solving..." else stringResource(R.string.scanner_solve_button))
                         }
                     }
                 }

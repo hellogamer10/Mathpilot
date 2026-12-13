@@ -153,6 +153,7 @@ fun MathPilotRoot(
     val searchQuery by viewModel.searchQuery.collectAsStateWithLifecycle()
     val manualInput by viewModel.manualInput.collectAsStateWithLifecycle()
     val manualError by viewModel.manualError.collectAsStateWithLifecycle()
+    val isSolving by viewModel.isSolving.collectAsStateWithLifecycle()
     val activeSolution by viewModel.activeSolution.collectAsStateWithLifecycle()
 
     val accessibilityConnected by AccessibilityServiceState.isConnected.collectAsStateWithLifecycle()
@@ -231,7 +232,7 @@ fun MathPilotRoot(
     fun openAccessibilitySettings() {
         Toast.makeText(
             context,
-            "Find \"MathPilot Auto-Select\" in Accessibility settings and turn it on.",
+            "Find \"QuizPilot Auto-Select\" in Accessibility settings and turn it on.",
             Toast.LENGTH_LONG
         ).show()
         val intent = Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)
@@ -250,7 +251,7 @@ fun MathPilotRoot(
 
     fun copyToClipboard(text: String) {
         val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-        cm.setPrimaryClip(ClipData.newPlainText("MathPilot Answer", text))
+        cm.setPrimaryClip(ClipData.newPlainText("QuizPilot Answer", text))
         if (settings.hapticFeedbackEnabled) {
             view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
         }
@@ -397,6 +398,10 @@ fun MathPilotRoot(
                             hasAccessibilityPermission = hasAccessibilityPermission,
                             autoSelectEnabled = settings.autoSelectAnswerEnabled,
                             scanIntervalSeconds = settings.scanIntervalSeconds,
+                            selectedSubject = settings.selectedSubject,
+                            offlineOnlyMode = settings.offlineOnlyMode,
+                            isSolving = isSolving,
+                            onSelectSubject = viewModel::setSelectedSubject,
                             onStartScanning = { launchScreenCaptureFlow() },
                             onPauseResume = {
                                 context.startService(
@@ -478,6 +483,8 @@ fun MathPilotRoot(
                             },
                             onAutoSelectChange = viewModel::setAutoSelectAnswerEnabled,
                             onAutoCalculateFromStartChange = viewModel::setAutoCalculateFromStart,
+                            onOfflineOnlyChange = viewModel::setOfflineOnlyMode,
+                            onAngleUnitDegreesChange = viewModel::setAngleUnitDegrees,
                             onRequestAccessibilityPermission = { openAccessibilitySettings() },
                             onHapticsChange = viewModel::setHapticFeedbackEnabled,
                             onSaveHistoryChange = viewModel::setSaveHistoryEnabled,

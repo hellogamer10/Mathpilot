@@ -30,8 +30,8 @@ data class TargetAnswerSpec(
 
 /**
  * Matches a solved [MathSolveResult.Success] against on-screen OCR tokens/lines
- * (such as multiple-choice answer buttons) or Accessibility node texts,
- * excluding the question's own bounding box and MathPilot's floating overlay bounds.
+ * (such as multiple-choice answer buttons, True/False, or text/numeric options) or Accessibility node texts,
+ * excluding the question's own bounding box and QuizPilot's floating overlay bounds.
  */
 object AnswerOptionFinder {
 
@@ -107,11 +107,14 @@ object AnswerOptionFinder {
     }
 
     fun buildTargetSpec(solution: MathSolveResult.Success): TargetAnswerSpec? {
-        val ans = solution.answer.trim()
-        if (ans.startsWith("True", ignoreCase = true)) {
+        var ans = solution.answer.trim()
+        // If formatted as "B) Mitochondria", allow matching both "B) Mitochondria" and "Mitochondria"
+        val optionStripped = OPTION_PREFIX.replace(ans, "").trim()
+
+        if (optionStripped.startsWith("True", ignoreCase = true) || ans.startsWith("True", ignoreCase = true)) {
             return TargetAnswerSpec(setOf("true"), null, "true")
         }
-        if (ans.startsWith("False", ignoreCase = true)) {
+        if (optionStripped.startsWith("False", ignoreCase = true) || ans.startsWith("False", ignoreCase = true)) {
             return TargetAnswerSpec(setOf("false"), null, "false")
         }
         if (ans.equals("Infinite solutions", ignoreCase = true) ||
@@ -121,6 +124,12 @@ object AnswerOptionFinder {
         }
 
         val exactStrings = HashSet<String>()
+        exactStrings.add(normalizeCompareString(ans))
+        if (optionStripped.isNotEmpty() && optionStripped != ans) {
+            exactStrings.add(normalizeCompareString(optionStripped))
+            ans = optionStripped
+        }
+
         val rhs = SIMPLE_VAR_VALUE.matchEntire(ans)?.groupValues?.get(1)?.trim() ?: ans
         if (rhs != ans) {
             exactStrings.add(normalizeCompareString(ans))
@@ -146,7 +155,10 @@ object AnswerOptionFinder {
 
     fun matchesTarget(rawToken: String, target: TargetAnswerSpec): Boolean {
         var cleaned = rawToken.trim()
-        if (cleaned.isEmpty() || cleaned.length > 48) return false
+        if (cleaned.isEmpty() || cleaned.length > 72) return false
+
+        val normalizedFull = normalizeCompareString(cleaned)
+        if (target.exactStrings.contains(normalizedFull)) return true
 
         cleaned = cleaned
             .replace('−', '-')

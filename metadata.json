@@ -1,6 +1,6 @@
 {
-  "name": "MathPilot",
-  "description": "Offline-first screen math scanner, floating overlay assistant, and step-by-step arithmetic and linear equation solver optimized for low-RAM Android devices.",
+  "name": "QuizPilot",
+  "description": "QuizPilot is a lightweight Android screen quiz & math scanner, movable floating overlay assistant, and offline-first symbolic math and multi-subject solver with optional key-free Wikimedia lookup optimized for 2 GB RAM devices.",
   "requestFramePermissions": [],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

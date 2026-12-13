@@ -7,9 +7,10 @@ import com.example.MathPilotApp
 import com.example.data.AppSettings
 import com.example.data.HistoryEntry
 import com.example.data.ThemeMode
-import com.example.math.MathEngine
+import com.example.knowledge.QuizSolverCoordinator
 import com.example.math.MathSolveResult
 import com.example.math.ProblemSource
+import com.example.math.SubjectCategory
 import com.example.scanner.ScannerStatus
 import com.example.scanner.ScannerUiSnapshot
 import kotlinx.coroutines.Dispatchers
@@ -46,6 +47,9 @@ class MathPilotViewModel(application: Application) : AndroidViewModel(applicatio
     private val _manualError = MutableStateFlow<String?>(null)
     val manualError: StateFlow<String?> = _manualError.asStateFlow()
 
+    private val _isSolving = MutableStateFlow(false)
+    val isSolving: StateFlow<Boolean> = _isSolving.asStateFlow()
+
     private val _activeSolution = MutableStateFlow<MathSolveResult.Success?>(null)
     val activeSolution: StateFlow<MathSolveResult.Success?> = _activeSolution.asStateFlow()
 
@@ -72,25 +76,39 @@ class MathPilotViewModel(application: Application) : AndroidViewModel(applicatio
     fun solveManualExpression(inputOverride: String? = null) {
         val raw = (inputOverride ?: _manualInput.value).trim()
         if (raw.isEmpty()) {
-            _manualError.value = "Enter an expression or equation to solve."
+            _manualError.value = "Enter a math expression or quiz question to solve."
             return
         }
         viewModelScope.launch {
-            val result = withContext(Dispatchers.Default) {
-                MathEngine.solve(raw, source = ProblemSource.MANUAL, confidence = null)
-            }
-            when (result) {
-                is MathSolveResult.Success -> {
-                    _manualError.value = null
-                    _activeSolution.value = result
-                    scannerRepo.setManualOrCorrectedResult(result)
-                    if (settings.value.saveHistoryEnabled) {
-                        historyRepo.saveSolution(result)
+            _isSolving.value = true
+            try {
+                val curSettings = settings.value
+                val dispatcher = if (curSettings.offlineOnlyMode) Dispatchers.Default else Dispatchers.IO
+                val result = withContext(dispatcher) {
+                    QuizSolverCoordinator.solveManual(
+                        rawInput = raw,
+                        source = ProblemSource.MANUAL,
+                        confidence = null,
+                        selectedSubjectOverride = curSettings.selectedSubject,
+                        offlineOnlyMode = curSettings.offlineOnlyMode,
+                        angleUnitDegrees = curSettings.angleUnitDegrees
+                    )
+                }
+                when (result) {
+                    is MathSolveResult.Success -> {
+                        _manualError.value = null
+                        _activeSolution.value = result
+                        scannerRepo.setManualOrCorrectedResult(result)
+                        if (curSettings.saveHistoryEnabled) {
+                            historyRepo.saveSolution(result)
+                        }
+                    }
+                    is MathSolveResult.Failure -> {
+                        _manualError.value = result.reason
                     }
                 }
-                is MathSolveResult.Failure -> {
-                    _manualError.value = result.reason
-                }
+            } finally {
+                _isSolving.value = false
             }
         }
     }
@@ -98,26 +116,40 @@ class MathPilotViewModel(application: Application) : AndroidViewModel(applicatio
     fun correctOcrAndSolve(correctedExpression: String) {
         val trimmed = correctedExpression.trim()
         if (trimmed.isEmpty()) {
-            _manualError.value = "Corrected expression cannot be empty."
+            _manualError.value = "Corrected question or expression cannot be empty."
             return
         }
         viewModelScope.launch {
-            val prevSource = _activeSolution.value?.source ?: ProblemSource.SCREEN_SCAN
-            val result = withContext(Dispatchers.Default) {
-                MathEngine.solve(trimmed, source = prevSource, confidence = 1.0f)
-            }
-            when (result) {
-                is MathSolveResult.Success -> {
-                    _manualError.value = null
-                    _activeSolution.value = result
-                    scannerRepo.setManualOrCorrectedResult(result)
-                    if (settings.value.saveHistoryEnabled) {
-                        historyRepo.saveSolution(result)
+            _isSolving.value = true
+            try {
+                val curSettings = settings.value
+                val prevSource = _activeSolution.value?.source ?: ProblemSource.SCREEN_SCAN
+                val dispatcher = if (curSettings.offlineOnlyMode) Dispatchers.Default else Dispatchers.IO
+                val result = withContext(dispatcher) {
+                    QuizSolverCoordinator.solveManual(
+                        rawInput = trimmed,
+                        source = prevSource,
+                        confidence = 1.0f,
+                        selectedSubjectOverride = curSettings.selectedSubject,
+                        offlineOnlyMode = curSettings.offlineOnlyMode,
+                        angleUnitDegrees = curSettings.angleUnitDegrees
+                    )
+                }
+                when (result) {
+                    is MathSolveResult.Success -> {
+                        _manualError.value = null
+                        _activeSolution.value = result
+                        scannerRepo.setManualOrCorrectedResult(result)
+                        if (curSettings.saveHistoryEnabled) {
+                            historyRepo.saveSolution(result)
+                        }
+                    }
+                    is MathSolveResult.Failure -> {
+                        _manualError.value = result.reason
                     }
                 }
-                is MathSolveResult.Failure -> {
-                    _manualError.value = result.reason
-                }
+            } finally {
+                _isSolving.value = false
             }
         }
     }
@@ -131,7 +163,12 @@ class MathPilotViewModel(application: Application) : AndroidViewModel(applicatio
             steps = entry.steps,
             confidence = entry.confidence,
             source = entry.source,
-            isEquation = entry.interpretedExpression.contains('=')
+            isEquation = entry.interpretedExpression.contains('='),
+            subject = entry.subject,
+            questionType = entry.questionType,
+            explanation = entry.explanation,
+            sources = entry.sources,
+            isUncertain = entry.isUncertain
         )
         _activeSolution.value = solution
         _manualInput.value = entry.question
@@ -176,6 +213,18 @@ class MathPilotViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun setAutoCalculateFromStart(enabled: Boolean) {
         viewModelScope.launch { settingsRepo.setAutoCalculateFromStart(enabled) }
+    }
+
+    fun setOfflineOnlyMode(enabled: Boolean) {
+        viewModelScope.launch { settingsRepo.setOfflineOnlyMode(enabled) }
+    }
+
+    fun setAngleUnitDegrees(degrees: Boolean) {
+        viewModelScope.launch { settingsRepo.setAngleUnitDegrees(degrees) }
+    }
+
+    fun setSelectedSubject(subject: SubjectCategory) {
+        viewModelScope.launch { settingsRepo.setSelectedSubject(subject) }
     }
 
     fun setAppInForeground(inForeground: Boolean) {

@@ -1,5 +1,7 @@
 package com.example.data
 
+import com.example.math.SubjectCategory
+
 enum class ThemeMode {
     DARK,
     LIGHT,
@@ -13,5 +15,8 @@ data class AppSettings(
     val hapticFeedbackEnabled: Boolean = true,
     val saveHistoryEnabled: Boolean = true,
     val autoSelectAnswerEnabled: Boolean = true,
-    val autoCalculateFromStart: Boolean = true
+    val autoCalculateFromStart: Boolean = true,
+    val offlineOnlyMode: Boolean = false,
+    val angleUnitDegrees: Boolean = true,
+    val selectedSubject: SubjectCategory = SubjectCategory.AUTO
 )

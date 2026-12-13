@@ -217,7 +217,8 @@ internal class FrameOcrProcessor {
             }
         }
 
-        val mergedRows = mergeSameRowLines(rawLines)
+        val stackedFractions = extractStackedFractions(rawLines)
+        val mergedRows = mergeSameRowLines(rawLines + stackedFractions)
         for ((mergedText, _) in mergedRows) {
             if (!confidences.containsKey(mergedText)) {
                 val parts = rawLines.filter { mergedText.contains(it.first) }
@@ -225,7 +226,7 @@ internal class FrameOcrProcessor {
                 if (avgConf != null) confidences[mergedText] = avgConf
             }
         }
-        val combinedLines = (mergedRows + rawLines).distinctBy { "${it.first}@${it.second?.toShortString()}" }
+        val combinedLines = (mergedRows + stackedFractions + rawLines).distinctBy { "${it.first}@${it.second?.toShortString()}" }
 
         return OcrExtractionOutput(
             lines = combinedLines,
@@ -333,6 +334,73 @@ internal class FrameOcrProcessor {
                 }
             }
             return merged
+        }
+
+        private val FRACTION_BAR_REGEX = Regex("""^[\-_—–=]{1,20}$""")
+        private val FRACTION_TERM_REGEX = Regex("""^[+\-−]?\s*(?:[a-zA-Z0-9().^√π+\-−*\s]{1,18})$""")
+
+        /**
+         * Reconstructs stacked fractions where numerator sits vertically above denominator
+         * (either separated by an OCR horizontal bar like "—" / "___" or tightly aligned).
+         */
+        internal fun extractStackedFractions(lines: List<Pair<String, Rect?>>): List<Pair<String, Rect?>> {
+            val boxed = lines.mapNotNull { (txt, box) ->
+                if (box == null || (box.bottom - box.top) <= 0 || (box.right - box.left) <= 0) null
+                else txt.trim() to box
+            }
+            if (boxed.size < 2) return emptyList()
+
+            val results = mutableListOf<Pair<String, Rect?>>()
+            for (i in boxed.indices) {
+                val (numText, numBox) = boxed[i]
+                if (FRACTION_BAR_REGEX.matches(numText) || numText.length > 18) continue
+                if (!FRACTION_TERM_REGEX.matches(numText) || numText.none { it.isDigit() || it.isLetter() }) continue
+
+                val numH = numBox.bottom - numBox.top
+                val numW = numBox.right - numBox.left
+                val numCx = (numBox.left + numBox.right) / 2
+                val numCy = (numBox.top + numBox.bottom) / 2
+
+                for (j in boxed.indices) {
+                    if (i == j) continue
+                    val (denText, denBox) = boxed[j]
+                    if (FRACTION_BAR_REGEX.matches(denText) || denText.length > 18) continue
+                    if (!FRACTION_TERM_REGEX.matches(denText) || denText.none { it.isDigit() || it.isLetter() }) continue
+                    if (denBox.top <= numCy) continue
+
+                    val denH = denBox.bottom - denBox.top
+                    val denW = denBox.right - denBox.left
+                    val denCx = (denBox.left + denBox.right) / 2
+
+                    val avgH = (numH + denH) / 2.0f
+                    val gap = denBox.top - numBox.bottom
+                    if (gap < -avgH * 0.2f || gap > avgH * 2.2f) continue
+
+                    val maxW = max(numW, denW).toFloat()
+                    if (abs(numCx - denCx) > maxW * 0.7f + avgH * 0.6f) continue
+
+                    val hasBarBetween = boxed.any { (midText, midBox) ->
+                        val midCy = (midBox.top + midBox.bottom) / 2
+                        val midCx = (midBox.left + midBox.right) / 2
+                        FRACTION_BAR_REGEX.matches(midText) &&
+                            midCy in numBox.top..denBox.bottom &&
+                            abs(midCx - (numCx + denCx) / 2) <= maxW + avgH
+                    }
+                    // Require either explicit bar OR tight spacing with pure numbers/single-var tokens
+                    val tightEnoughWithoutBar = gap <= avgH * 1.15f &&
+                        numText.count { it == ' ' } <= 1 && denText.count { it == ' ' } <= 1
+                    if (hasBarBetween || tightEnoughWithoutBar) {
+                        val union = Rect(
+                            min(numBox.left, denBox.left),
+                            min(numBox.top, denBox.top),
+                            max(numBox.right, denBox.right),
+                            max(numBox.bottom, denBox.bottom)
+                        )
+                        results.add("(($numText)/($denText))" to union)
+                    }
+                }
+            }
+            return results
         }
     }
 }

@@ -53,6 +53,8 @@ fun SettingsScreen(
     onToggleOverlayVisibilityNow: () -> Unit,
     onAutoSelectChange: (Boolean) -> Unit,
     onAutoCalculateFromStartChange: (Boolean) -> Unit,
+    onOfflineOnlyChange: (Boolean) -> Unit = {},
+    onAngleUnitDegreesChange: (Boolean) -> Unit = {},
     onRequestAccessibilityPermission: () -> Unit,
     onHapticsChange: (Boolean) -> Unit,
     onSaveHistoryChange: (Boolean) -> Unit,
@@ -230,6 +232,28 @@ fun SettingsScreen(
                         }
                     )
                 }
+            }
+        }
+
+        item(key = "settings_solver_mode") {
+            SettingsCard(
+                title = stringResource(R.string.settings_knowledge_title),
+                modifier = Modifier.widthIn(max = 640.dp)
+            ) {
+                SettingsSwitchRow(
+                    title = stringResource(R.string.settings_offline_toggle),
+                    subtitle = stringResource(R.string.settings_offline_sub),
+                    checked = settings.offlineOnlyMode,
+                    onCheckedChange = onOfflineOnlyChange,
+                    testTag = "settings_offline_only_switch"
+                )
+                SettingsSwitchRow(
+                    title = stringResource(R.string.settings_trig_degrees_toggle),
+                    subtitle = stringResource(R.string.settings_trig_degrees_sub),
+                    checked = settings.angleUnitDegrees,
+                    onCheckedChange = onAngleUnitDegreesChange,
+                    testTag = "settings_trig_degrees_switch"
+                )
             }
         }
 

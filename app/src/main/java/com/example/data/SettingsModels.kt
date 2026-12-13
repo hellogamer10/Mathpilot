@@ -11,5 +11,7 @@ data class AppSettings(
     val scanIntervalSeconds: Int = 5,
     val overlayEnabled: Boolean = true,
     val hapticFeedbackEnabled: Boolean = true,
-    val saveHistoryEnabled: Boolean = true
+    val saveHistoryEnabled: Boolean = true,
+    val autoSelectAnswerEnabled: Boolean = true,
+    val autoCalculateFromStart: Boolean = true
 )

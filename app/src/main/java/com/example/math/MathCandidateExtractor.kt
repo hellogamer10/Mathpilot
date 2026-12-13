@@ -11,64 +11,130 @@ data class MathCandidate(
 
 /**
  * Extracts and ranks valid mathematical expressions/equations from raw OCR text lines.
- * Ignores common screen UI noise (clock times like 12:34, battery percentages, URLs, etc.).
+ * Ignores common screen UI noise (clock times like 12:34, hyphenated/slash dates,
+ * unary signs like "+ 18", quiz progress counters like "3/10", option badges like "A) 41",
+ * battery percentages, URLs, etc.).
  */
 object MathCandidateExtractor {
 
     private val TIME_PATTERN = Regex("""^\d{1,2}:\d{2}(?::\d{2})?(?:\s*[APap][Mm])?$""")
     private val URL_PATTERN = Regex("""https?://|www\.|\.com|\.org|\.net""", RegexOption.IGNORE_CASE)
     private val DATE_SLASH_PATTERN = Regex("""^\d{1,2}/\d{1,2}/\d{2,4}$""")
+    private val DATE_DASH_PATTERN = Regex("""^(?:\d{4}-\d{1,2}-\d{1,2}|\d{1,2}-\d{1,2}-\d{2,4})$""")
+    private val VERSION_PATTERN = Regex("""^v?\d+(?:\.\d+){2,}$""", RegexOption.IGNORE_CASE)
+    private val CHOICE_BADGE_SINGLE_NUMBER = Regex("""^\(?[A-Da-d]\s*[.):\]]\s*[+\-−]?\d+(?:\.\d+)?%?$""")
+    private val BARE_FRACTION_COUNTER = Regex("""^(\d{1,2})\s*/\s*(\d{1,3})$""")
+    private val UI_LABEL_NOISE = Regex(
+        """\b(score|level|lives|timer|battery|progress|step|pts|xp|coins)\b""",
+        RegexOption.IGNORE_CASE
+    )
+    private val QUESTION_CUE_PATTERN = Regex(
+        """(?:=|\?|_|☐|□|\bsolve\b|\bwhat\s+is\b|\bcalculate\b|\bfind\b)""",
+        RegexOption.IGNORE_CASE
+    )
     private val WORD_MATH_TRIGGER = Regex(
         """\b(sum of|difference between|product of|divide\s+.+\s+by|subtract\s+.+\s+from|add\s+.+\s+(?:and|to)|multiply\s+.+\s+by|percent of|%\s+of)\b""",
         RegexOption.IGNORE_CASE
     )
-    private val MATH_OPERATOR_TRIGGER = Regex("""[+\-−×÷*/^=²³⁴⁵⁶⁷⁸⁹½¼¾]""")
+    private val MATH_OPERATOR_TRIGGER = Regex("""[+\-−–×÷*/^=²³⁴⁵⁶⁷⁸⁹½¼¾]""")
     private val HAS_DIGIT = Regex("""\d""")
 
     fun extractBestCandidate(
         lines: List<Pair<String, Rect?>>,
-        source: ProblemSource = ProblemSource.SCREEN_SCAN
+        source: ProblemSource = ProblemSource.SCREEN_SCAN,
+        frameWidth: Int = 0,
+        frameHeight: Int = 0
     ): MathCandidate? {
-        return extractCandidates(lines, source).firstOrNull()
+        return extractCandidates(lines, source, frameWidth, frameHeight).firstOrNull()
     }
 
     fun extractCandidates(
         lines: List<Pair<String, Rect?>>,
-        source: ProblemSource = ProblemSource.SCREEN_SCAN
+        source: ProblemSource = ProblemSource.SCREEN_SCAN,
+        frameWidth: Int = 0,
+        frameHeight: Int = 0
     ): List<MathCandidate> {
         val candidates = mutableListOf<MathCandidate>()
+        val seenNormalized = HashSet<String>()
+
         for ((rawLine, box) in lines) {
             val cleaned = rawLine.trim()
             if (cleaned.length < 3 || cleaned.length > 140) continue
             if (!HAS_DIGIT.containsMatchIn(cleaned)) continue
             if (TIME_PATTERN.matches(cleaned)) continue
             if (DATE_SLASH_PATTERN.matches(cleaned)) continue
+            if (DATE_DASH_PATTERN.matches(cleaned)) continue
+            if (VERSION_PATTERN.matches(cleaned)) continue
             if (URL_PATTERN.containsMatchIn(cleaned)) continue
+            if (CHOICE_BADGE_SINGLE_NUMBER.matches(cleaned)) continue
 
             val hasOp = MATH_OPERATOR_TRIGGER.containsMatchIn(cleaned)
             val hasWordMath = WORD_MATH_TRIGGER.containsMatchIn(cleaned)
             if (!hasOp && !hasWordMath) continue
 
-            // Avoid matching bare standalone negative numbers or battery badges like "-12" or "85%"
-            if (!hasWordMath && Regex("""^[+-]?\d+(?:\.\d+)?%?$""").matches(cleaned)) continue
+            // Avoid matching bare standalone numbers/percentages with optional whitespace after sign (e.g. "+ 18", "- 5", "85%")
+            if (!hasWordMath && Regex("""^[+\-−]?\s*\d+(?:\.\d+)?%?$""").matches(cleaned)) continue
+
+            // Avoid matching screen quiz counters like "3/10" or "1/5" unless explicitly phrased as a question
+            if (source == ProblemSource.SCREEN_SCAN && !QUESTION_CUE_PATTERN.containsMatchIn(cleaned)) {
+                val fracMatch = BARE_FRACTION_COUNTER.matchEntire(cleaned)
+                if (fracMatch != null) {
+                    val num = fracMatch.groupValues[1].toIntOrNull() ?: 0
+                    val den = fracMatch.groupValues[2].toIntOrNull() ?: 0
+                    if (den in 2..100 && num in 1..den) continue
+                }
+            }
+
+            // Require substantive math (equation, word math, or at least two numeric operands)
+            val normalized = runCatching { MathNormalizer.normalize(cleaned) }.getOrNull() ?: continue
+            if (!hasSubstantiveMath(normalized, hasWordMath)) continue
 
             val solved = MathEngine.solve(cleaned, source = source, confidence = estimateConfidence(cleaned))
             if (solved is MathSolveResult.Success) {
                 var score = 10
+                if (QUESTION_CUE_PATTERN.containsMatchIn(cleaned)) score += 30
                 if (solved.isEquation) score += 25
                 if (hasWordMath) score += 20
                 if (cleaned.contains('(') || cleaned.contains('^') || cleaned.contains('%')) score += 10
                 if (solved.steps.size >= 3) score += 10
-                // Prefer cleaner, shorter math lines over noisy prose
                 if (cleaned.count { it.isLetter() } <= 6 || hasWordMath) score += 15
-                candidates.add(MathCandidate(cleaned, solved, score, box))
+                if (UI_LABEL_NOISE.containsMatchIn(cleaned) && !QUESTION_CUE_PATTERN.containsMatchIn(cleaned)) {
+                    score -= 40
+                }
+
+                // Prefer larger, centrally placed text boxes when frame geometry is available
+                if (box != null && frameHeight > 0) {
+                    val heightBonus = ((box.height().toFloat() / frameHeight.toFloat()) * 320f)
+                        .toInt()
+                        .coerceIn(0, 32)
+                    score += heightBonus
+
+                    val centerYFrac = box.centerY().toFloat() / frameHeight.toFloat()
+                    if (centerYFrac in 0.10f..0.78f) {
+                        score += 15
+                    } else if (centerYFrac < 0.06f || centerYFrac > 0.90f) {
+                        score -= 25
+                    }
+                }
+
+                val dedupKey = "${solved.interpretedExpression}=${solved.answer}"
+                if (seenNormalized.add(dedupKey)) {
+                    candidates.add(MathCandidate(cleaned, solved, score, box))
+                }
             }
         }
         return candidates.sortedByDescending { it.score }
     }
 
+    private fun hasSubstantiveMath(normalized: String, hasWordMath: Boolean): Boolean {
+        if (hasWordMath || normalized.contains('=')) return true
+        val tokens = runCatching { MathTokenizer.tokenize(normalized) }.getOrNull() ?: return false
+        val numCount = tokens.count { it is MathToken.NumberLit }
+        return numCount >= 2
+    }
+
     private fun estimateConfidence(line: String): Float {
-        val noiseChars = line.count { !it.isDigit() && !it.isWhitespace() && it !in "+-−×÷*/^=().,%xXyYzZ²³⁴" }
+        val noiseChars = line.count { !it.isDigit() && !it.isWhitespace() && it !in "+-−×÷*/^=().,%xXyYzZ²³⁴_?☐□[]" }
         return (0.96f - (noiseChars * 0.04f)).coerceIn(0.55f, 0.98f)
     }
 }

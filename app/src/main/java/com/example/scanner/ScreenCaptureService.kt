@@ -41,12 +41,9 @@ import kotlinx.coroutines.withContext
 
 /**
  * Foreground service managing user-consented [MediaProjection] screen capture,
- * configurable interval OCR scanning, resource cleanup, and the floating overlay.
- *
- * Compliant with Android 10 (API 29) through Android 16 (API 36), including:
- * - Android 14+ foregroundServiceType="mediaProjection" startForeground ordering.
- * - Mandatory [MediaProjection.Callback] registration before creating VirtualDisplay.
- * - [MediaProjection.Callback.onStop] and [onCapturedContentResize] resource lifecycle handling.
+ * configurable interval OCR scanning, automatic answer option matching/selection
+ * via [MathPilotAccessibilityService], immediate calculate-from-start restarts,
+ * and the compact floating overlay.
  */
 class ScreenCaptureService : Service() {
 
@@ -67,13 +64,20 @@ class ScreenCaptureService : Service() {
 
     private var currentSettings = AppSettings()
     private var isPaused = false
+    private var isScanInProgress = false
     private var captureWidth = 720
     private var captureHeight = 1280
+    private var displayWidth = 720
+    private var displayHeight = 1280
     private var captureDensityDpi = 320
+
+    private var lastSavedSolutionKey: String? = null
+    private var lastTapSignature: String? = null
+    private var lastTapAtMillis: Long = 0L
+    private var cooldownRetryCount: Int = 0
 
     private val projectionCallback = object : MediaProjection.Callback() {
         override fun onStop() {
-            // System or user stopped projection via status bar chip or lock screen
             mainHandler.post {
                 stopAllAndFinish()
             }
@@ -82,6 +86,8 @@ class ScreenCaptureService : Service() {
         override fun onCapturedContentResize(width: Int, height: Int) {
             if (width > 0 && height > 0) {
                 mainHandler.post {
+                    displayWidth = width
+                    displayHeight = height
                     resizeCaptureSurface(width, height)
                 }
             }
@@ -163,10 +169,12 @@ class ScreenCaptureService : Service() {
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
         if (mediaProjection != null) {
-            val (w, h, dpi) = computeDisplayMetrics()
-            if (w != captureWidth || h != captureHeight) {
-                captureDensityDpi = dpi
-                resizeCaptureSurface(w, h)
+            val metrics = computeDisplayMetrics()
+            displayWidth = metrics.rawWidth
+            displayHeight = metrics.rawHeight
+            if (metrics.captureWidth != captureWidth || metrics.captureHeight != captureHeight) {
+                captureDensityDpi = metrics.densityDpi
+                resizeCaptureSurface(metrics.rawWidth, metrics.rawHeight)
             }
         }
     }
@@ -184,6 +192,12 @@ class ScreenCaptureService : Service() {
         }
 
         releaseCaptureResources()
+        lastSavedSolutionKey = null
+        lastTapSignature = null
+        lastTapAtMillis = 0L
+        cooldownRetryCount = 0
+        frameProcessor.resetDeduplication()
+
         val mgr = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
         val projection = mgr.getMediaProjection(resultCode, resultData)
         if (projection == null) {
@@ -195,11 +209,13 @@ class ScreenCaptureService : Service() {
         mediaProjection = projection
         projection.registerCallback(projectionCallback, mainHandler)
 
-        val (w, h, dpi) = computeDisplayMetrics()
-        captureWidth = w
-        captureHeight = h
-        captureDensityDpi = dpi
-        setupVirtualDisplay(projection, w, h, dpi)
+        val metrics = computeDisplayMetrics()
+        displayWidth = metrics.rawWidth
+        displayHeight = metrics.rawHeight
+        captureWidth = metrics.captureWidth
+        captureHeight = metrics.captureHeight
+        captureDensityDpi = metrics.densityDpi
+        setupVirtualDisplay(projection, captureWidth, captureHeight, captureDensityDpi)
 
         isPaused = false
         app.scannerSessionRepository.setCaptureActive(active = true, paused = false)
@@ -209,7 +225,7 @@ class ScreenCaptureService : Service() {
             app.scannerSessionRepository.setOverlayVisible(shown)
         }
 
-        restartPeriodicLoop()
+        restartPeriodicLoop(initialDelayMs = 800L, forceFirst = true)
     }
 
     private fun setupVirtualDisplay(
@@ -219,7 +235,6 @@ class ScreenCaptureService : Service() {
         dpi: Int
     ) {
         imageReader?.close()
-        // maxImages = 2 keeps memory footprint minimal while allowing acquireLatestImage()
         val reader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2)
         imageReader = reader
         virtualDisplay = projection.createVirtualDisplay(
@@ -247,24 +262,32 @@ class ScreenCaptureService : Service() {
         frameProcessor.resetDeduplication()
     }
 
-    private fun computeDisplayMetrics(): Triple<Int, Int, Int> {
+    private data class DisplaySizeMetrics(
+        val rawWidth: Int,
+        val rawHeight: Int,
+        val captureWidth: Int,
+        val captureHeight: Int,
+        val densityDpi: Int
+    )
+
+    private fun computeDisplayMetrics(): DisplaySizeMetrics {
         val wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
         val densityDpi = resources.displayMetrics.densityDpi
         val rawW: Int
         val rawH: Int
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             val bounds = wm.maximumWindowMetrics.bounds
-            rawW = bounds.width()
-            rawH = bounds.height()
+            rawW = bounds.width().coerceAtLeast(1)
+            rawH = bounds.height().coerceAtLeast(1)
         } else {
             val dm = android.util.DisplayMetrics()
             @Suppress("DEPRECATION")
             wm.defaultDisplay.getRealMetrics(dm)
-            rawW = dm.widthPixels
-            rawH = dm.heightPixels
+            rawW = dm.widthPixels.coerceAtLeast(1)
+            rawH = dm.heightPixels.coerceAtLeast(1)
         }
         val (bw, bh) = boundResolution(rawW, rawH)
-        return Triple(bw, bh, densityDpi)
+        return DisplaySizeMetrics(rawW, rawH, bw, bh, densityDpi)
     }
 
     private fun boundResolution(w: Int, h: Int): Pair<Int, Int> {
@@ -274,14 +297,20 @@ class ScreenCaptureService : Service() {
         return (w * scale).toInt().coerceAtLeast(1) to (h * scale).toInt().coerceAtLeast(1)
     }
 
-    private fun restartPeriodicLoop() {
+    private fun restartPeriodicLoop(initialDelayMs: Long = 550L, forceFirst: Boolean = false) {
         scanLoopJob?.cancel()
         scanLoopJob = serviceScope.launch {
-            // Brief initial delay so user can switch back to their target app if needed
-            delay(800L)
+            delay(initialDelayMs)
+            var nextForce = forceFirst
             while (isActive && !isPaused && mediaProjection != null) {
-                performScanCycle(forceScan = false)
-                delay(currentSettings.scanIntervalSeconds * 1000L)
+                val restartImmediatelyFromStart = performScanCycle(forceScan = nextForce)
+                nextForce = restartImmediatelyFromStart
+                val waitMs = if (restartImmediatelyFromStart) {
+                    550L
+                } else {
+                    currentSettings.scanIntervalSeconds * 1000L
+                }
+                delay(waitMs)
             }
         }
     }
@@ -295,52 +324,140 @@ class ScreenCaptureService : Service() {
             return
         }
         serviceScope.launch {
-            performScanCycle(forceScan = forceScan)
+            frameProcessor.resetDeduplication()
+            val restartFromStart = performScanCycle(forceScan = forceScan)
+            if (restartFromStart && !isPaused) {
+                restartPeriodicLoop(initialDelayMs = 550L, forceFirst = true)
+            }
         }
     }
 
-    private suspend fun performScanCycle(forceScan: Boolean) {
-        val reader = imageReader ?: return
-        if (isPaused && !forceScan) return
+    /**
+     * Executes one OCR + Math solve + optional Auto-Select cycle.
+     * @return true if an answer was selected (or transitioning) and scanning should
+     * immediately restart from the beginning for the next problem.
+     */
+    private suspend fun performScanCycle(forceScan: Boolean): Boolean {
+        val reader = imageReader ?: return false
+        if (isPaused && !forceScan) return false
+        if (isScanInProgress) return false
+
+        // Do not scan MathPilot's own UI while the user is looking at MathPilot
+        if (app.scannerSessionRepository.isAppInForeground && !forceScan) {
+            app.scannerSessionRepository.updateStatus(
+                ScannerStatus.SCANNING,
+                "Switch to another app to scan math problems on screen."
+            )
+            return false
+        }
 
         val image = try {
             reader.acquireLatestImage()
         } catch (_: Exception) {
             null
-        } ?: return
+        } ?: return false
 
+        isScanInProgress = true
         try {
             app.scannerSessionRepository.updateStatus(ScannerStatus.RECOGNISING)
+            val overlayBitmapRect = overlayController?.getOverlayBoundsInBitmap(
+                bitmapWidth = captureWidth,
+                bitmapHeight = captureHeight,
+                screenWidth = displayWidth,
+                screenHeight = displayHeight
+            )
+
             val ocrOutput = withContext(Dispatchers.Default) {
-                frameProcessor.processImage(image, forceScan = forceScan)
+                frameProcessor.processImage(
+                    image = image,
+                    forceScan = forceScan,
+                    overlayRectInBitmap = overlayBitmapRect
+                )
             }
             if (ocrOutput.skippedDuplicate) {
                 app.scannerSessionRepository.updateStatus(
                     if (isPaused) ScannerStatus.PAUSED else ScannerStatus.SCANNING
                 )
-                return
+                return false
             }
 
             app.scannerSessionRepository.updateStatus(ScannerStatus.SOLVING)
             val candidates = withContext(Dispatchers.Default) {
-                MathCandidateExtractor.extractCandidates(ocrOutput.lines, ProblemSource.SCREEN_SCAN)
+                MathCandidateExtractor.extractCandidates(
+                    lines = ocrOutput.lines,
+                    source = ProblemSource.SCREEN_SCAN,
+                    frameWidth = ocrOutput.bitmapWidth,
+                    frameHeight = ocrOutput.bitmapHeight
+                )
             }
 
             val best = candidates.firstOrNull()
             if (best != null) {
                 val highlights = candidates.map { it.solution.interpretedExpression }
                 app.scannerSessionRepository.publishSolution(best.solution, highlights)
-                if (currentSettings.saveHistoryEnabled) {
+
+                val solutionKey = "${best.solution.interpretedExpression}=${best.solution.answer}"
+                if (currentSettings.saveHistoryEnabled && solutionKey != lastSavedSolutionKey) {
+                    lastSavedSolutionKey = solutionKey
                     app.historyRepository.saveSolution(best.solution)
                 }
+
+                if (currentSettings.autoSelectAnswerEnabled &&
+                    AccessibilityServiceState.isConnected.value
+                ) {
+                    val overlayScreenRect = overlayController?.getOverlayBoundsOnScreen()
+                    val match = withContext(Dispatchers.Default) {
+                        AnswerOptionFinder.findBestAnswerOption(
+                            solution = best.solution,
+                            questionBox = best.boundingBox,
+                            tokens = ocrOutput.answerTokens,
+                            bitmapWidth = ocrOutput.bitmapWidth,
+                            bitmapHeight = ocrOutput.bitmapHeight,
+                            screenWidth = displayWidth,
+                            screenHeight = displayHeight,
+                            overlayScreenRect = overlayScreenRect
+                        )
+                    }
+
+                    if (match != null) {
+                        val sig = "${best.solution.interpretedExpression}=>${match.screenX.toInt() / 24},${match.screenY.toInt() / 24}"
+                        val now = System.currentTimeMillis()
+                        val inCooldown = sig == lastTapSignature && (now - lastTapAtMillis) < 1600L
+
+                        if (!inCooldown) {
+                            val tapped = AccessibilityServiceState.tapAt(match.screenX, match.screenY)
+                            if (tapped) {
+                                lastTapSignature = sig
+                                lastTapAtMillis = System.currentTimeMillis()
+                                cooldownRetryCount = 0
+                                if (currentSettings.autoCalculateFromStart) {
+                                    lastSavedSolutionKey = null
+                                    frameProcessor.resetDeduplication()
+                                    app.scannerSessionRepository.resetForNextCalculation(match.matchedText)
+                                    return true
+                                } else {
+                                    app.scannerSessionRepository.publishSelectedOnly(match.matchedText)
+                                }
+                            }
+                        } else if (currentSettings.autoCalculateFromStart && cooldownRetryCount < 2) {
+                            cooldownRetryCount++
+                            frameProcessor.resetDeduplication()
+                            return true
+                        }
+                    }
+                }
             } else {
+                cooldownRetryCount = 0
                 app.scannerSessionRepository.publishNoQuestionFound()
             }
+            return false
         } catch (e: Exception) {
             app.scannerSessionRepository.publishFailure(
                 e.message ?: "Unable to process screen frame."
             )
+            return false
         } finally {
+            isScanInProgress = false
             runCatching { image.close() }
         }
     }
@@ -358,8 +475,9 @@ class ScreenCaptureService : Service() {
             frameProcessor.release()
             app.scannerSessionRepository.setCaptureActive(active = true, paused = true)
         } else {
+            frameProcessor.resetDeduplication()
             app.scannerSessionRepository.setCaptureActive(active = true, paused = false)
-            restartPeriodicLoop()
+            restartPeriodicLoop(initialDelayMs = 500L, forceFirst = true)
         }
         updateNotification()
     }

@@ -26,6 +26,7 @@ data class ScannerUiSnapshot(
     val latestResult: MathSolveResult.Success? = null,
     val detectedHighlights: List<String> = emptyList(),
     val statusDetail: String? = null,
+    val lastSelectedAnswer: String? = null,
     val lastScanAtMillis: Long? = null
 )
 
@@ -36,6 +37,9 @@ data class ScannerUiSnapshot(
 class ScannerSessionRepository {
     private val _snapshot = MutableStateFlow(ScannerUiSnapshot())
     val snapshot: StateFlow<ScannerUiSnapshot> = _snapshot.asStateFlow()
+
+    @Volatile
+    var isAppInForeground: Boolean = false
 
     fun updateStatus(status: ScannerStatus, detail: String? = null) {
         _snapshot.update {
@@ -51,6 +55,7 @@ class ScannerSessionRepository {
             it.copy(
                 isCaptureActive = active,
                 isPaused = paused,
+                lastSelectedAnswer = if (!active) null else it.lastSelectedAnswer,
                 status = when {
                     !active -> ScannerStatus.READY
                     paused -> ScannerStatus.PAUSED
@@ -75,6 +80,28 @@ class ScannerSessionRepository {
                 detectedHighlights = highlights.take(4),
                 statusDetail = null,
                 lastScanAtMillis = System.currentTimeMillis()
+            )
+        }
+    }
+
+    fun resetForNextCalculation(selectedAnswer: String) {
+        _snapshot.update {
+            it.copy(
+                status = ScannerStatus.SCANNING,
+                latestResult = null,
+                detectedHighlights = emptyList(),
+                lastSelectedAnswer = selectedAnswer,
+                statusDetail = "Selected \"$selectedAnswer\" — calculating next from start...",
+                lastScanAtMillis = System.currentTimeMillis()
+            )
+        }
+    }
+
+    fun publishSelectedOnly(selectedAnswer: String) {
+        _snapshot.update {
+            it.copy(
+                lastSelectedAnswer = selectedAnswer,
+                statusDetail = "Selected \"$selectedAnswer\" on screen."
             )
         }
     }

@@ -19,6 +19,8 @@ class SettingsRepository(private val context: Context) {
         val OVERLAY_ENABLED = booleanPreferencesKey("overlay_enabled")
         val HAPTIC_ENABLED = booleanPreferencesKey("haptic_enabled")
         val SAVE_HISTORY = booleanPreferencesKey("save_history")
+        val AUTO_SELECT_ANSWER = booleanPreferencesKey("auto_select_answer")
+        val AUTO_CALC_FROM_START = booleanPreferencesKey("auto_calc_from_start")
     }
 
     val settingsFlow: Flow<AppSettings> = context.mathPilotDataStore.data.map { prefs ->
@@ -29,7 +31,9 @@ class SettingsRepository(private val context: Context) {
             scanIntervalSeconds = (prefs[Keys.SCAN_INTERVAL] ?: 5).coerceIn(2, 30),
             overlayEnabled = prefs[Keys.OVERLAY_ENABLED] ?: true,
             hapticFeedbackEnabled = prefs[Keys.HAPTIC_ENABLED] ?: true,
-            saveHistoryEnabled = prefs[Keys.SAVE_HISTORY] ?: true
+            saveHistoryEnabled = prefs[Keys.SAVE_HISTORY] ?: true,
+            autoSelectAnswerEnabled = prefs[Keys.AUTO_SELECT_ANSWER] ?: true,
+            autoCalculateFromStart = prefs[Keys.AUTO_CALC_FROM_START] ?: true
         )
     }
 
@@ -51,5 +55,13 @@ class SettingsRepository(private val context: Context) {
 
     suspend fun setSaveHistoryEnabled(enabled: Boolean) {
         context.mathPilotDataStore.edit { it[Keys.SAVE_HISTORY] = enabled }
+    }
+
+    suspend fun setAutoSelectAnswerEnabled(enabled: Boolean) {
+        context.mathPilotDataStore.edit { it[Keys.AUTO_SELECT_ANSWER] = enabled }
+    }
+
+    suspend fun setAutoCalculateFromStart(enabled: Boolean) {
+        context.mathPilotDataStore.edit { it[Keys.AUTO_CALC_FROM_START] = enabled }
     }
 }

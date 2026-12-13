@@ -170,6 +170,18 @@ class MathPilotViewModel(application: Application) : AndroidViewModel(applicatio
         viewModelScope.launch { settingsRepo.setSaveHistoryEnabled(enabled) }
     }
 
+    fun setAutoSelectAnswerEnabled(enabled: Boolean) {
+        viewModelScope.launch { settingsRepo.setAutoSelectAnswerEnabled(enabled) }
+    }
+
+    fun setAutoCalculateFromStart(enabled: Boolean) {
+        viewModelScope.launch { settingsRepo.setAutoCalculateFromStart(enabled) }
+    }
+
+    fun setAppInForeground(inForeground: Boolean) {
+        scannerRepo.isAppInForeground = inForeground
+    }
+
     fun onPermissionRequestStarted() {
         scannerRepo.updateStatus(ScannerStatus.REQUESTING_PERMISSION)
     }

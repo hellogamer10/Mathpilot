@@ -72,10 +72,15 @@ class MathEngineTest {
     }
 
     @Test
-    fun `candidate extractor filters UI clock and selects math`() {
+    fun `candidate extractor filters UI clock, dates, unary signs, counters, and selects math`() {
         val lines = listOf(
             "12:45" to null,
             "84%" to null,
+            "+ 18" to null,
+            "- 5" to null,
+            "2026-12-13" to null,
+            "3/10" to null,
+            "A) 41" to null,
             "https://example.com" to null,
             "Solve: 3(x - 2) = 9" to null,
             "Settings" to null
@@ -83,8 +88,26 @@ class MathEngineTest {
         val best = MathCandidateExtractor.extractBestCandidate(lines)
         assertEquals("x = 5", best?.solution?.answer)
 
-        val onlyNoise = MathCandidateExtractor.extractBestCandidate(listOf("12:45" to null, "99%" to null))
+        val onlyNoise = MathCandidateExtractor.extractBestCandidate(
+            listOf(
+                "12:45" to null,
+                "99%" to null,
+                "+ 18" to null,
+                "- 5" to null,
+                "2026-12-13" to null,
+                "3/10" to null,
+                "B) 25" to null
+            )
+        )
         assertNull(onlyNoise)
+    }
+
+    @Test
+    fun `normalizes blank answer slots on quiz questions`() {
+        assertSolved("7 × 8 = ___", "56")
+        assertSolved("14 + 27 = [ ]", "41")
+        assertSolved("9 × 6 = ☐", "54")
+        assertSolved("12 x 4 = ?", "48")
     }
 
     private fun assertSolved(input: String, expectedAnswer: String) {

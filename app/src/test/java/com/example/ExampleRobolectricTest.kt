@@ -29,6 +29,15 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 
+import android.graphics.Rect
+import com.example.math.MathCandidateExtractor
+import com.example.math.ProblemSource
+import com.example.scanner.AnswerOptionFinder
+import com.example.scanner.FrameOcrProcessor
+import com.example.scanner.OcrBoxedText
+import com.example.scanner.ScannerSessionRepository
+import com.example.scanner.ScannerStatus
+
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [36]) // Keep pinned to 36; Robolectric 4.16.1 does not support API 37
 class ExampleRobolectricTest {
@@ -59,6 +68,12 @@ class ExampleRobolectricTest {
             ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION,
             fgsService!!.foregroundServiceType
         )
+
+        val a11yService = pkgInfo.services?.firstOrNull {
+            it.name.endsWith("MathPilotAccessibilityService")
+        }
+        assertNotNull(a11yService)
+        assertEquals(Manifest.permission.BIND_ACCESSIBILITY_SERVICE, a11yService!!.permission)
     }
 
     @Test
@@ -79,6 +94,68 @@ class ExampleRobolectricTest {
         repo.deleteEntry(id)
         val afterDelete = repo.observeHistory(flowOf("")).first()
         assertTrue(afterDelete.isEmpty())
+    }
+
+    @Test
+    fun `answer option finder locates button coordinates excluding question and overlay`() {
+        val questionRect = Rect(120, 300, 560, 380)
+        val solution = MathEngine.solve("2 + 0 = ?", source = ProblemSource.SCREEN_SCAN) as MathSolveResult.Success
+
+        val tokens = listOf(
+            OcrBoxedText("2", Rect(130, 310, 170, 370), isStandaloneElement = true), // inside question!
+            OcrBoxedText("5", Rect(100, 620, 220, 700), isStandaloneElement = true),
+            OcrBoxedText("B) 2", Rect(380, 620, 540, 700), isStandaloneElement = false),
+            OcrBoxedText("9", Rect(100, 760, 220, 840), isStandaloneElement = true),
+            OcrBoxedText("2", Rect(380, 30, 440, 80), isStandaloneElement = true) // inside overlay rect
+        )
+
+        val overlayScreenRect = Rect(500, 20, 700, 140)
+        val match = AnswerOptionFinder.findBestAnswerOption(
+            solution = solution,
+            questionBox = questionRect,
+            tokens = tokens,
+            bitmapWidth = 720,
+            bitmapHeight = 1280,
+            screenWidth = 1080,
+            screenHeight = 1920,
+            overlayScreenRect = overlayScreenRect
+        )
+
+        assertNotNull(match)
+        assertEquals("B) 2", match!!.matchedText)
+        // centerX = 460 -> 460 * 1.5 = 690, centerY = 660 -> 660 * 1.5 = 990
+        assertEquals(690f, match.screenX, 0.5f)
+        assertEquals(990f, match.screenY, 0.5f)
+    }
+
+    @Test
+    fun `row merging and session reset for calculate from start work cleanly`() {
+        val fragmentedTiles = listOf(
+            "14" to Rect(100, 400, 160, 460),
+            "+" to Rect(180, 405, 210, 455),
+            "27" to Rect(230, 400, 290, 460),
+            "=" to Rect(310, 410, 340, 450),
+            "?" to Rect(360, 400, 390, 460)
+        )
+        val merged = FrameOcrProcessor.mergeSameRowLines(fragmentedTiles)
+        val candidate = MathCandidateExtractor.extractBestCandidate(
+            lines = merged + fragmentedTiles,
+            source = ProblemSource.SCREEN_SCAN,
+            frameWidth = 720,
+            frameHeight = 1280
+        )
+        assertNotNull(candidate)
+        assertEquals("41", candidate!!.solution.answer)
+
+        val repo = ScannerSessionRepository()
+        repo.publishSolution(candidate.solution, listOf("14 + 27"))
+        assertEquals(ScannerStatus.RESULT_FOUND, repo.snapshot.value.status)
+
+        repo.resetForNextCalculation("41")
+        assertEquals(ScannerStatus.SCANNING, repo.snapshot.value.status)
+        assertEquals("41", repo.snapshot.value.lastSelectedAnswer)
+        assertTrue(repo.snapshot.value.detectedHighlights.isEmpty())
+        assertEquals(null, repo.snapshot.value.latestResult)
     }
 
     @Test
@@ -115,5 +192,9 @@ class ExampleRobolectricTest {
         composeTestRule.waitForIdle()
         composeTestRule.onNodeWithTag("settings_list").performScrollToIndex(2)
         composeTestRule.onNodeWithTag("settings_interval_5s").assertIsDisplayed()
+
+        composeTestRule.onNodeWithTag("settings_list").performScrollToIndex(4)
+        composeTestRule.onNodeWithTag("settings_auto_select_switch").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("settings_calc_from_start_switch").assertIsDisplayed()
     }
 }

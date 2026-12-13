@@ -12,9 +12,15 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 import java.nio.ByteBuffer
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
+import kotlin.math.abs
+import kotlin.math.max
+import kotlin.math.min
 
 internal data class OcrExtractionOutput(
     val lines: List<Pair<String, Rect?>>,
+    val answerTokens: List<OcrBoxedText>,
+    val bitmapWidth: Int,
+    val bitmapHeight: Int,
     val skippedDuplicate: Boolean
 )
 
@@ -22,8 +28,9 @@ internal data class OcrExtractionOutput(
  * Memory-conscious OCR helper optimized for 2 GB RAM devices:
  * - Computes a fast 64-point luma fingerprint on the raw Image buffer before allocating a Bitmap.
  * - Skips identical frames without waking ML Kit.
+ * - Filters out MathPilot's own floating overlay bounds and the top status bar.
+ * - Merges same-row horizontal OCR tiles (e.g. [14] [+] [27] [=] [?]) into unified expressions.
  * - Handles Image rowStride padding cleanly and recycles Bitmaps immediately after OCR.
- * - Closes [TextRecognizer] when scanning stops or pauses.
  */
 internal class FrameOcrProcessor {
 
@@ -50,30 +57,35 @@ internal class FrameOcrProcessor {
         }
     }
 
-    suspend fun processImage(image: Image, forceScan: Boolean): OcrExtractionOutput {
+    suspend fun processImage(
+        image: Image,
+        forceScan: Boolean,
+        overlayRectInBitmap: Rect? = null
+    ): OcrExtractionOutput {
         val plane = image.planes.firstOrNull()
-            ?: return OcrExtractionOutput(emptyList(), skippedDuplicate = false)
+            ?: return OcrExtractionOutput(emptyList(), emptyList(), 0, 0, skippedDuplicate = false)
         val buffer = plane.buffer
         val pixelStride = plane.pixelStride
         val rowStride = plane.rowStride
         val width = image.width
         val height = image.height
         if (width <= 0 || height <= 0) {
-            return OcrExtractionOutput(emptyList(), skippedDuplicate = false)
+            return OcrExtractionOutput(emptyList(), emptyList(), 0, 0, skippedDuplicate = false)
         }
 
         val fingerprint = computeFingerprint(buffer, width, height, pixelStride, rowStride)
         if (!forceScan && lastFrameFingerprint != null && lastFrameFingerprint == fingerprint) {
-            return OcrExtractionOutput(emptyList(), skippedDuplicate = true)
+            return OcrExtractionOutput(emptyList(), emptyList(), width, height, skippedDuplicate = true)
         }
         lastFrameFingerprint = fingerprint
 
         val bitmap = copyImageToBoundedBitmap(buffer, width, height, pixelStride, rowStride)
+        val bmpW = bitmap.width
+        val bmpH = bitmap.height
         return try {
             val inputImage = InputImage.fromBitmap(bitmap, 0)
             val visionText = recognizeAwait(getOrCreateRecognizer(), inputImage)
-            val lines = extractLines(visionText)
-            OcrExtractionOutput(lines = lines, skippedDuplicate = false)
+            extractStructuredOcr(visionText, bmpW, bmpH, overlayRectInBitmap)
         } finally {
             if (!bitmap.isRecycled) {
                 bitmap.recycle()
@@ -147,17 +159,67 @@ internal class FrameOcrProcessor {
         return hash
     }
 
-    private fun extractLines(visionText: Text): List<Pair<String, Rect?>> {
-        val result = ArrayList<Pair<String, Rect?>>(visionText.textBlocks.size * 2)
+    private fun extractStructuredOcr(
+        visionText: Text,
+        bitmapWidth: Int,
+        bitmapHeight: Int,
+        overlayRectInBitmap: Rect?
+    ): OcrExtractionOutput {
+        val statusBarBottom = (bitmapHeight * 0.052f).toInt()
+        val rawLines = ArrayList<Pair<String, Rect?>>(visionText.textBlocks.size * 2)
+        val answerTokens = ArrayList<OcrBoxedText>(visionText.textBlocks.size * 4)
+
         for (block in visionText.textBlocks) {
             for (line in block.lines) {
                 val text = line.text.trim()
-                if (text.isNotEmpty()) {
-                    result.add(text to line.boundingBox)
+                val lineBox = line.boundingBox
+                if (text.isEmpty()) continue
+                if (isExcludedBox(lineBox, statusBarBottom, overlayRectInBitmap)) continue
+
+                rawLines.add(text to lineBox)
+                answerTokens.add(OcrBoxedText(text, lineBox, isStandaloneElement = false))
+
+                for (element in line.elements) {
+                    val elText = element.text.trim()
+                    val elBox = element.boundingBox
+                    if (elText.isNotEmpty() && !isExcludedBox(elBox, statusBarBottom, overlayRectInBitmap)) {
+                        answerTokens.add(OcrBoxedText(elText, elBox, isStandaloneElement = true))
+                    }
                 }
             }
         }
-        return result
+
+        val mergedRows = mergeSameRowLines(rawLines)
+        val combinedLines = (mergedRows + rawLines).distinctBy { "${it.first}@${it.second?.toShortString()}" }
+
+        return OcrExtractionOutput(
+            lines = combinedLines,
+            answerTokens = answerTokens,
+            bitmapWidth = bitmapWidth,
+            bitmapHeight = bitmapHeight,
+            skippedDuplicate = false
+        )
+    }
+
+    private fun isExcludedBox(
+        box: Rect?,
+        statusBarBottom: Int,
+        overlayRectInBitmap: Rect?
+    ): Boolean {
+        if (box == null) return false
+        if (box.bottom <= statusBarBottom) return true
+        if (overlayRectInBitmap != null) {
+            val interLeft = max(overlayRectInBitmap.left, box.left)
+            val interTop = max(overlayRectInBitmap.top, box.top)
+            val interRight = min(overlayRectInBitmap.right, box.right)
+            val interBottom = min(overlayRectInBitmap.bottom, box.bottom)
+            if (interLeft < interRight && interTop < interBottom) {
+                val interArea = (interRight - interLeft).toLong() * (interBottom - interTop).toLong()
+                val boxArea = (box.width().toLong() * box.height().toLong()).coerceAtLeast(1L)
+                if (interArea.toFloat() / boxArea.toFloat() > 0.25f) return true
+            }
+        }
+        return false
     }
 
     private suspend fun recognizeAwait(
@@ -171,5 +233,67 @@ internal class FrameOcrProcessor {
             .addOnFailureListener { exc ->
                 if (cont.isActive) cont.resumeWithException(exc)
             }
+    }
+
+    companion object {
+        /**
+         * Merges horizontally adjacent OCR lines that sit on the same visual row
+         * (common when quiz UIs render numbers/operators in separate rounded tiles).
+         */
+        internal fun mergeSameRowLines(lines: List<Pair<String, Rect?>>): List<Pair<String, Rect?>> {
+            val boxed = lines.mapNotNull { (txt, box) ->
+                if (box == null || box.height() <= 0) null else txt to box
+            }
+            if (boxed.size < 2) return emptyList()
+
+            val sortedByY = boxed.sortedBy { it.second.centerY() }
+            val rows = mutableListOf<MutableList<Pair<String, Rect>>>()
+            for (item in sortedByY) {
+                val targetRow = rows.firstOrNull { row ->
+                    val refBox = row.first().second
+                    val avgH = (refBox.height() + item.second.height()) / 2f
+                    abs(refBox.centerY() - item.second.centerY()) <= avgH * 0.55f
+                }
+                if (targetRow != null) {
+                    targetRow.add(item)
+                } else {
+                    rows.add(mutableListOf(item))
+                }
+            }
+
+            val merged = mutableListOf<Pair<String, Rect?>>()
+            for (row in rows) {
+                if (row.size < 2) continue
+                val ordered = row.sortedBy { it.second.left }
+                val avgH = ordered.map { it.second.height() }.average().toFloat()
+                // Only merge adjacent items that are reasonably close horizontally
+                val clusters = mutableListOf<MutableList<Pair<String, Rect>>>()
+                var current = mutableListOf(ordered.first())
+                for (i in 1 until ordered.size) {
+                    val prev = current.last()
+                    val next = ordered[i]
+                    val gap = next.second.left - prev.second.right
+                    if (gap <= avgH * 3.0f) {
+                        current.add(next)
+                    } else {
+                        clusters.add(current)
+                        current = mutableListOf(next)
+                    }
+                }
+                clusters.add(current)
+
+                for (cluster in clusters) {
+                    if (cluster.size >= 2) {
+                        val combinedText = cluster.joinToString(" ") { it.first }
+                        val unionRect = Rect(cluster.first().second)
+                        for (j in 1 until cluster.size) {
+                            unionRect.union(cluster[j].second)
+                        }
+                        merged.add(combinedText to unionRect)
+                    }
+                }
+            }
+            return merged
+        }
     }
 }

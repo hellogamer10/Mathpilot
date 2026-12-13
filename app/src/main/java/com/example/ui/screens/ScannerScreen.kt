@@ -60,6 +60,8 @@ fun ScannerScreen(
     activeSolution: MathSolveResult.Success?,
     hasOverlayPermission: Boolean,
     hasNotificationPermission: Boolean,
+    hasAccessibilityPermission: Boolean,
+    autoSelectEnabled: Boolean,
     scanIntervalSeconds: Int,
     onStartScanning: () -> Unit,
     onPauseResume: () -> Unit,
@@ -67,6 +69,7 @@ fun ScannerScreen(
     onScanNow: () -> Unit,
     onRequestOverlayPermission: () -> Unit,
     onRequestNotificationPermission: () -> Unit,
+    onRequestAccessibilityPermission: () -> Unit,
     onManualInputChange: (String) -> Unit,
     onAppendToken: (String) -> Unit,
     onSolveManual: () -> Unit,
@@ -107,8 +110,13 @@ fun ScannerScreen(
                                     style = MaterialTheme.typography.headlineSmall,
                                     color = MaterialTheme.colorScheme.onSurface
                                 )
+                                val autoSelectSummary = when {
+                                    autoSelectEnabled && hasAccessibilityPermission -> "Auto-select ON"
+                                    autoSelectEnabled -> "Auto-select needs Accessibility"
+                                    else -> "Auto-select OFF"
+                                }
                                 Text(
-                                    text = "Interval: ${scanIntervalSeconds}s • Bundled offline OCR",
+                                    text = "Interval: ${scanIntervalSeconds}s • $autoSelectSummary",
                                     style = MaterialTheme.typography.labelMedium,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
@@ -423,6 +431,28 @@ fun ScannerScreen(
                                     Text(stringResource(R.string.scanner_notif_grant))
                                 }
                             }
+                        }
+
+                        OutlinedButton(
+                            onClick = onRequestAccessibilityPermission,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .defaultMinSize(minHeight = 48.dp)
+                                .testTag("scanner_accessibility_permission_button")
+                        ) {
+                            Icon(
+                                painter = painterResource(id = R.drawable.ic_sparkle),
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                if (hasAccessibilityPermission) {
+                                    stringResource(R.string.scanner_accessibility_ready)
+                                } else {
+                                    stringResource(R.string.scanner_accessibility_grant)
+                                }
+                            )
                         }
                     }
                 }

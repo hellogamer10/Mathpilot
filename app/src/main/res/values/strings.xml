@@ -78,4 +78,15 @@
     <string name="fgs_notif_title">MathPilot Scanner Active</string>
     <string name="fgs_notif_text">Scanning screen every %1$ds • Local offline OCR</string>
     <string name="fgs_notif_paused">MathPilot Scanner Paused</string>
+
+    <!-- Accessibility Auto-Select -->
+    <string name="accessibility_service_label">MathPilot Auto-Select</string>
+    <string name="accessibility_service_description">Allows MathPilot to tap the matching solved answer choice on your screen when Auto-Select is enabled. MathPilot never reads passwords or transmits screen data.</string>
+    <string name="scanner_accessibility_grant">Enable Auto-Select</string>
+    <string name="scanner_accessibility_ready">Auto-Select Ready</string>
+    <string name="settings_auto_select_title">Auto-Select &amp; Continuous Solve</string>
+    <string name="settings_auto_select_toggle">Auto-Select Matching Answer</string>
+    <string name="settings_auto_select_sub">Automatically tap the solved answer button on screen when found.</string>
+    <string name="settings_calc_from_start_toggle">Calculate From Start After Selection</string>
+    <string name="settings_calc_from_start_sub">Immediately reset state and scan the next question right after selecting an answer.</string>
 </resources>

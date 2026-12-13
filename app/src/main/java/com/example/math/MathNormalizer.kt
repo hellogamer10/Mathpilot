@@ -63,8 +63,11 @@ internal object MathNormalizer {
         // Strip leading question numbering like "1)" or "Q1." if followed by math
         s = s.replace(Regex("""^(?:Q?\d+[.)]\s+)(?=[0-9(a-zA-Z-])"""), "")
         s = PREFIX_NOISE.replace(s, "").trim()
-        // Strip trailing question mark or trailing bare "=" (e.g., "4 + 5 = ?")
-        s = s.replace(Regex("""\s*=?\s*\?+$"""), "").trim()
+        // Strip trailing blank answer slots like "= ?", "= ___", "= [ ]", "= ()", "= ☐", or bare "="
+        s = s.replace(
+            Regex("""\s*=?\s*(?:\?+|_+|\.{2,}|\[[\s?_]*\]|\([\s?_]*\)|[☐□▯◻⬜❓]+)+\s*$"""),
+            ""
+        ).trim()
         if (s.endsWith("=")) {
             s = s.dropLast(1).trim()
         }
@@ -89,8 +92,8 @@ internal object MathNormalizer {
         while (i < s.length) {
             val ch = s[i]
             when {
-                ch == '×' || ch == '·' || ch == '∗' -> sb.append('*')
-                ch == '÷' -> sb.append('/')
+                ch == '×' || ch == '·' || ch == '∗' || ch == '•' || ch == '∙' || ch == '⋅' -> sb.append('*')
+                ch == '÷' || ch == '∕' || ch == '⁄' -> sb.append('/')
                 ch == '−' || ch == '–' || ch == '—' -> sb.append('-')
                 ch == '[' || ch == '{' -> sb.append('(')
                 ch == ']' || ch == '}' -> sb.append(')')

@@ -321,11 +321,39 @@ internal class FloatingOverlayController(
         }
     }
 
+    fun getOverlayBoundsOnScreen(): android.graphics.Rect? {
+        val view = rootContainer ?: return null
+        if (view.width <= 0 || view.height <= 0) return null
+        val loc = IntArray(2)
+        view.getLocationOnScreen(loc)
+        return android.graphics.Rect(loc[0], loc[1], loc[0] + view.width, loc[1] + view.height)
+    }
+
+    fun getOverlayBoundsInBitmap(
+        bitmapWidth: Int,
+        bitmapHeight: Int,
+        screenWidth: Int,
+        screenHeight: Int
+    ): android.graphics.Rect? {
+        if (bitmapWidth <= 0 || bitmapHeight <= 0 || screenWidth <= 0 || screenHeight <= 0) return null
+        val screenRect = getOverlayBoundsOnScreen() ?: return null
+        val scaleX = bitmapWidth.toFloat() / screenWidth.toFloat()
+        val scaleY = bitmapHeight.toFloat() / screenHeight.toFloat()
+        val pad = 8
+        return android.graphics.Rect(
+            ((screenRect.left * scaleX).toInt() - pad).coerceAtLeast(0),
+            ((screenRect.top * scaleY).toInt() - pad).coerceAtLeast(0),
+            ((screenRect.right * scaleX).toInt() + pad).coerceAtMost(bitmapWidth),
+            ((screenRect.bottom * scaleY).toInt() + pad).coerceAtMost(bitmapHeight)
+        )
+    }
+
     fun updateState(snapshot: ScannerUiSnapshot) {
         val label = when (snapshot.status) {
             ScannerStatus.READY -> context.getString(R.string.status_ready)
             ScannerStatus.REQUESTING_PERMISSION -> context.getString(R.string.status_requesting)
-            ScannerStatus.SCANNING -> context.getString(R.string.status_scanning)
+            ScannerStatus.SCANNING -> snapshot.lastSelectedAnswer?.let { "Tap: $it" }
+                ?: context.getString(R.string.status_scanning)
             ScannerStatus.RECOGNISING -> context.getString(R.string.status_recognising)
             ScannerStatus.SOLVING -> context.getString(R.string.status_solving)
             ScannerStatus.RESULT_FOUND -> context.getString(R.string.status_result_found)
@@ -355,6 +383,8 @@ internal class FloatingOverlayController(
         val result = snapshot.latestResult
         if (snapshot.status == ScannerStatus.RESULT_FOUND && result != null) {
             showAnswerPill(result)
+        } else if (snapshot.status == ScannerStatus.SCANNING && result == null) {
+            pillContainer?.visibility = View.GONE
         }
     }
 

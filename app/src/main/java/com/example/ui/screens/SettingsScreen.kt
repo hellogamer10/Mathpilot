@@ -43,6 +43,7 @@ import com.example.data.ThemeMode
 fun SettingsScreen(
     settings: AppSettings,
     hasOverlayPermission: Boolean,
+    hasAccessibilityPermission: Boolean,
     isCaptureActive: Boolean,
     isOverlayVisible: Boolean,
     onThemeModeChange: (ThemeMode) -> Unit,
@@ -50,6 +51,9 @@ fun SettingsScreen(
     onOverlayEnabledChange: (Boolean) -> Unit,
     onRequestOverlayPermission: () -> Unit,
     onToggleOverlayVisibilityNow: () -> Unit,
+    onAutoSelectChange: (Boolean) -> Unit,
+    onAutoCalculateFromStartChange: (Boolean) -> Unit,
+    onRequestAccessibilityPermission: () -> Unit,
     onHapticsChange: (Boolean) -> Unit,
     onSaveHistoryChange: (Boolean) -> Unit,
     onClearHistoryClick: () -> Unit,
@@ -182,6 +186,49 @@ fun SettingsScreen(
                             Text(if (isOverlayVisible) "Hide Bar" else "Show Bar")
                         }
                     }
+                }
+            }
+        }
+
+        item(key = "settings_auto_select") {
+            SettingsCard(
+                title = stringResource(R.string.settings_auto_select_title),
+                modifier = Modifier.widthIn(max = 640.dp)
+            ) {
+                SettingsSwitchRow(
+                    title = stringResource(R.string.settings_auto_select_toggle),
+                    subtitle = stringResource(R.string.settings_auto_select_sub),
+                    checked = settings.autoSelectAnswerEnabled,
+                    onCheckedChange = onAutoSelectChange,
+                    testTag = "settings_auto_select_switch"
+                )
+                SettingsSwitchRow(
+                    title = stringResource(R.string.settings_calc_from_start_toggle),
+                    subtitle = stringResource(R.string.settings_calc_from_start_sub),
+                    checked = settings.autoCalculateFromStart,
+                    onCheckedChange = onAutoCalculateFromStartChange,
+                    testTag = "settings_calc_from_start_switch"
+                )
+                OutlinedButton(
+                    onClick = onRequestAccessibilityPermission,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .defaultMinSize(minHeight = 48.dp)
+                        .testTag("settings_accessibility_perm_button")
+                ) {
+                    Icon(
+                        painter = painterResource(id = R.drawable.ic_sparkle),
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        if (hasAccessibilityPermission) {
+                            stringResource(R.string.scanner_accessibility_ready)
+                        } else {
+                            stringResource(R.string.scanner_accessibility_grant)
+                        }
+                    )
                 }
             }
         }

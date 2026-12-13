@@ -67,6 +67,7 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import com.example.data.ThemeMode
+import com.example.scanner.AccessibilityServiceState
 import com.example.scanner.FloatingOverlayController
 import com.example.scanner.ScreenCaptureService
 import com.example.ui.MathPilotViewModel
@@ -154,18 +155,39 @@ fun MathPilotRoot(
     val manualError by viewModel.manualError.collectAsStateWithLifecycle()
     val activeSolution by viewModel.activeSolution.collectAsStateWithLifecycle()
 
+    val accessibilityConnected by AccessibilityServiceState.isConnected.collectAsStateWithLifecycle()
     var hasOverlayPermission by remember { mutableStateOf(Settings.canDrawOverlays(context)) }
     var hasNotificationPermission by remember { mutableStateOf(checkNotificationPermission(context)) }
+    var hasAccessibilityPermission by remember {
+        mutableStateOf(
+            accessibilityConnected || AccessibilityServiceState.isEnabledInSettings(context)
+        )
+    }
+
+    LaunchedEffect(accessibilityConnected) {
+        hasAccessibilityPermission = accessibilityConnected ||
+            AccessibilityServiceState.isEnabledInSettings(context)
+    }
 
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_RESUME) {
-                hasOverlayPermission = Settings.canDrawOverlays(context)
-                hasNotificationPermission = checkNotificationPermission(context)
+            when (event) {
+                Lifecycle.Event.ON_START -> viewModel.setAppInForeground(true)
+                Lifecycle.Event.ON_STOP -> viewModel.setAppInForeground(false)
+                Lifecycle.Event.ON_RESUME -> {
+                    hasOverlayPermission = Settings.canDrawOverlays(context)
+                    hasNotificationPermission = checkNotificationPermission(context)
+                    hasAccessibilityPermission = AccessibilityServiceState.isConnected.value ||
+                        AccessibilityServiceState.isEnabledInSettings(context)
+                }
+                else -> Unit
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
-        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+        onDispose {
+            viewModel.setAppInForeground(false)
+            lifecycleOwner.lifecycle.removeObserver(observer)
+        }
     }
 
     val mediaProjectionLauncher = rememberLauncherForActivityResult(
@@ -203,6 +225,16 @@ fun MathPilotRoot(
             Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
             Uri.parse("package:${context.packageName}")
         )
+        runCatching { context.startActivity(intent) }
+    }
+
+    fun openAccessibilitySettings() {
+        Toast.makeText(
+            context,
+            "Find \"MathPilot Auto-Select\" in Accessibility settings and turn it on.",
+            Toast.LENGTH_LONG
+        ).show()
+        val intent = Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)
         runCatching { context.startActivity(intent) }
     }
 
@@ -362,6 +394,8 @@ fun MathPilotRoot(
                             activeSolution = activeSolution,
                             hasOverlayPermission = hasOverlayPermission,
                             hasNotificationPermission = hasNotificationPermission,
+                            hasAccessibilityPermission = hasAccessibilityPermission,
+                            autoSelectEnabled = settings.autoSelectAnswerEnabled,
                             scanIntervalSeconds = settings.scanIntervalSeconds,
                             onStartScanning = { launchScreenCaptureFlow() },
                             onPauseResume = {
@@ -394,6 +428,7 @@ fun MathPilotRoot(
                                     notificationLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
                                 }
                             },
+                            onRequestAccessibilityPermission = { openAccessibilitySettings() },
                             onManualInputChange = viewModel::updateManualInput,
                             onAppendToken = viewModel::appendToken,
                             onSolveManual = {
@@ -426,6 +461,7 @@ fun MathPilotRoot(
                         SettingsScreen(
                             settings = settings,
                             hasOverlayPermission = hasOverlayPermission,
+                            hasAccessibilityPermission = hasAccessibilityPermission,
                             isCaptureActive = scannerSnapshot.isCaptureActive,
                             isOverlayVisible = scannerSnapshot.isOverlayVisible,
                             onThemeModeChange = viewModel::setThemeMode,
@@ -440,6 +476,9 @@ fun MathPilotRoot(
                                 }
                                 context.startService(ScreenCaptureService.controlIntent(context, action))
                             },
+                            onAutoSelectChange = viewModel::setAutoSelectAnswerEnabled,
+                            onAutoCalculateFromStartChange = viewModel::setAutoCalculateFromStart,
+                            onRequestAccessibilityPermission = { openAccessibilitySettings() },
                             onHapticsChange = viewModel::setHapticFeedbackEnabled,
                             onSaveHistoryChange = viewModel::setSaveHistoryEnabled,
                             onClearHistoryClick = {

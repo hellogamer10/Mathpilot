@@ -49,4 +49,4 @@ The generated APK is output to:
 app/build/outputs/apk/debug/app-debug.apk
 ```
 
-GitHub Actions workflow `.github/workflows/android-apk.yml` automatically sets up Java 17 and the Android SDK, runs all unit/Robolectric tests, builds `app-debug.apk`, and uploads it as a downloadable workflow artifact.
+GitHub Actions workflow `.github/workflows/android-apk.yml` automatically sets up JDK 21 and the Android SDK, runs all unit/Robolectric tests, builds `app-debug.apk`, and uploads it as a downloadable workflow artifact.

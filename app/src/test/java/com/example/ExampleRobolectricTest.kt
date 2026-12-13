@@ -10,6 +10,7 @@ import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performScrollToIndex
 import androidx.compose.ui.test.performTextInput
 import androidx.test.core.app.ApplicationProvider
@@ -147,6 +148,27 @@ class ExampleRobolectricTest {
         assertNotNull(candidate)
         assertEquals("41", candidate!!.solution.answer)
 
+        // Verify tiny multiplication symbol ("×" 12px tall) merges cleanly with tall numbers (60px tall)
+        val mulTiles = listOf(
+            "5" to Rect(120, 380, 170, 440),
+            "×" to Rect(195, 412, 215, 424),
+            "12" to Rect(240, 380, 320, 440)
+        )
+        val mulMerged = FrameOcrProcessor.mergeSameRowLines(mulTiles)
+        val mulCandidate = MathCandidateExtractor.extractBestCandidate(
+            lines = mulMerged + mulTiles,
+            source = ProblemSource.SCREEN_SCAN,
+            frameWidth = 720,
+            frameHeight = 1280
+        )
+        assertNotNull(mulCandidate)
+        assertEquals("60", mulCandidate!!.solution.answer)
+
+        // Verify bracketed / space-prefixed option matches like "A 60" or "[7145]"
+        val target60 = AnswerOptionFinder.buildTargetSpec(mulCandidate.solution)!!
+        assertTrue(AnswerOptionFinder.matchesTarget("A 60", target60))
+        assertTrue(AnswerOptionFinder.matchesTarget("[60]", target60))
+
         val repo = ScannerSessionRepository()
         repo.publishSolution(candidate.solution, listOf("14 + 27"))
         assertEquals(ScannerStatus.RESULT_FOUND, repo.snapshot.value.status)
@@ -176,8 +198,8 @@ class ExampleRobolectricTest {
             composeTestRule.onNodeWithTag("scanner_list").performScrollToIndex(2)
             composeTestRule.onAllNodesWithTag("result_answer_text").fetchSemanticsNodes().isNotEmpty()
         }
-        composeTestRule.onNodeWithTag("result_answer_text").assertIsDisplayed()
-        composeTestRule.onNodeWithText("x = 5").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("result_answer_text").performScrollTo().assertIsDisplayed()
+        composeTestRule.onNodeWithText("x = 5").performScrollTo().assertIsDisplayed()
 
         // Navigate to History and verify saved
         composeTestRule.onNodeWithTag("nav_history").performClick()
@@ -194,7 +216,8 @@ class ExampleRobolectricTest {
         composeTestRule.onNodeWithTag("settings_interval_5s").assertIsDisplayed()
 
         composeTestRule.onNodeWithTag("settings_list").performScrollToIndex(4)
-        composeTestRule.onNodeWithTag("settings_auto_select_switch").assertIsDisplayed()
-        composeTestRule.onNodeWithTag("settings_calc_from_start_switch").assertIsDisplayed()
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("settings_auto_select_switch").performScrollTo().assertIsDisplayed()
+        composeTestRule.onNodeWithTag("settings_calc_from_start_switch").performScrollTo().assertIsDisplayed()
     }
 }

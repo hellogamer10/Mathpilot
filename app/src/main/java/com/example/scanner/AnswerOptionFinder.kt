@@ -22,18 +22,26 @@ data class AnswerMatch(
     val score: Int
 )
 
+data class TargetAnswerSpec(
+    val exactStrings: Set<String>,
+    val numericValue: Double?,
+    val booleanText: String?
+)
+
 /**
  * Matches a solved [MathSolveResult.Success] against on-screen OCR tokens/lines
- * (such as multiple-choice answer buttons), excluding the question's own bounding box
- * and MathPilot's floating overlay bounds.
+ * (such as multiple-choice answer buttons) or Accessibility node texts,
+ * excluding the question's own bounding box and MathPilot's floating overlay bounds.
  */
 object AnswerOptionFinder {
 
-    private val OPTION_PREFIX = Regex("""^\(?[A-Da-d]\s*[.):\]]\s*""")
+    private val OPTION_PREFIX = Regex("""^(?:\(?[A-Da-d]\s*[.):\]]\s*|[A-Da-d]\s+(?=[+\-−]?\d))""")
     private val NUMERIC_PREFIX = Regex("""^[1-4]\)\s+""")
     private val EQUALS_PREFIX = Regex("""^=\s*""")
+    private val SURROUNDING_BRACKETS = Regex("""^[\[(\{]|[\])\}.,]$""")
     private val SIMPLE_NUMBER = Regex("""^[+-]?\d+(?:\.\d+)?$""")
     private val SIMPLE_FRACTION = Regex("""^([+-]?\d+)\s*/\s*(\d+)$""")
+    private val MIXED_FRACTION = Regex("""^([+-]?\d+)\s+(\d+)\s*/\s*(\d+)$""")
     private val SIMPLE_VAR_VALUE = Regex("""^[a-zA-Z]\s*=\s*(.+)$""")
 
     fun findBestAnswerOption(
@@ -80,9 +88,8 @@ object AnswerOptionFinder {
                     score -= 10
                 }
             }
-            // Prefer reasonable clickable button text height (not tiny edge badges)
             val relHeight = box.height().toFloat() / bitmapHeight.toFloat()
-            if (relHeight in 0.018f..0.16f) score += 15
+            if (relHeight in 0.014f..0.18f) score += 15
 
             val candidate = AnswerMatch(
                 matchedText = token.text.trim(),
@@ -99,34 +106,26 @@ object AnswerOptionFinder {
         return bestMatch
     }
 
-    private data class TargetSpec(
-        val exactStrings: Set<String>,
-        val numericValue: Double?,
-        val booleanText: String?
-    )
-
-    private fun buildTargetSpec(solution: MathSolveResult.Success): TargetSpec? {
+    fun buildTargetSpec(solution: MathSolveResult.Success): TargetAnswerSpec? {
         val ans = solution.answer.trim()
         if (ans.startsWith("True", ignoreCase = true)) {
-            return TargetSpec(setOf("true"), null, "true")
+            return TargetAnswerSpec(setOf("true"), null, "true")
         }
         if (ans.startsWith("False", ignoreCase = true)) {
-            return TargetSpec(setOf("false"), null, "false")
+            return TargetAnswerSpec(setOf("false"), null, "false")
         }
         if (ans.equals("Infinite solutions", ignoreCase = true) ||
             ans.equals("No solution", ignoreCase = true)
         ) {
-            return TargetSpec(setOf(ans.lowercase()), null, null)
+            return TargetAnswerSpec(setOf(ans.lowercase()), null, null)
         }
 
         val exactStrings = HashSet<String>()
-        // Strip leading "x = " for equations so both "x = 5" and "5" can match option buttons
         val rhs = SIMPLE_VAR_VALUE.matchEntire(ans)?.groupValues?.get(1)?.trim() ?: ans
         if (rhs != ans) {
             exactStrings.add(normalizeCompareString(ans))
         }
 
-        // Handle "5/4 (1.25)" style answers
         val parenSplit = Regex("""^(.+?)\s*\(([^)]+)\)$""").matchEntire(rhs)
         val primaryPart = parenSplit?.groupValues?.get(1)?.trim() ?: rhs
         val secondaryPart = parenSplit?.groupValues?.get(2)?.trim()
@@ -142,10 +141,10 @@ object AnswerOptionFinder {
         val numericValue = parseSimpleValue(secondaryPart ?: primaryPart)
             ?: parseSimpleValue(primaryPart)
 
-        return TargetSpec(exactStrings, numericValue, null)
+        return TargetAnswerSpec(exactStrings, numericValue, null)
     }
 
-    private fun matchesTarget(rawToken: String, target: TargetSpec): Boolean {
+    fun matchesTarget(rawToken: String, target: TargetAnswerSpec): Boolean {
         var cleaned = rawToken.trim()
         if (cleaned.isEmpty() || cleaned.length > 48) return false
 
@@ -159,6 +158,12 @@ object AnswerOptionFinder {
         cleaned = OPTION_PREFIX.replace(cleaned, "").trim()
         cleaned = NUMERIC_PREFIX.replace(cleaned, "").trim()
         cleaned = EQUALS_PREFIX.replace(cleaned, "").trim()
+        while (cleaned.length > 1 && SURROUNDING_BRACKETS.containsMatchIn(cleaned.take(1))) {
+            cleaned = cleaned.drop(1).trim()
+        }
+        while (cleaned.length > 1 && SURROUNDING_BRACKETS.containsMatchIn(cleaned.takeLast(1))) {
+            cleaned = cleaned.dropLast(1).trim()
+        }
         if (cleaned.isEmpty()) return false
 
         if (target.booleanText != null) {
@@ -170,7 +175,6 @@ object AnswerOptionFinder {
             return true
         }
 
-        // For equation options like "x = 5" when normalizedCmp has var=
         val varMatch = SIMPLE_VAR_VALUE.matchEntire(cleaned)
         if (varMatch != null) {
             val rhsClean = varMatch.groupValues[1].trim()
@@ -189,7 +193,18 @@ object AnswerOptionFinder {
     }
 
     private fun parseSimpleValue(text: String): Double? {
-        val compact = text.replace(" ", "")
+        val trimmed = text.trim()
+        MIXED_FRACTION.matchEntire(trimmed)?.let { mixed ->
+            val whole = mixed.groupValues[1].toLongOrNull() ?: return null
+            val num = mixed.groupValues[2].toLongOrNull() ?: return null
+            val den = mixed.groupValues[3].toLongOrNull() ?: return null
+            if (den == 0L) return null
+            val sign = if (whole < 0L || trimmed.startsWith("-")) -1L else 1L
+            val absWhole = abs(whole)
+            return ExactNumber.fromRational(Rational(sign * (absWhole * den + num), den)).value
+        }
+
+        val compact = trimmed.replace(" ", "")
         if (SIMPLE_NUMBER.matches(compact)) {
             return compact.toDoubleOrNull()
         }
@@ -209,7 +224,7 @@ object AnswerOptionFinder {
 
     private fun isOverlappingQuestion(box: Rect, questionBox: Rect?): Boolean {
         if (questionBox == null) return false
-        val pad = max(4, questionBox.height() / 8)
+        val pad = max(2, questionBox.height() / 16)
         val expanded = Rect(
             questionBox.left - pad,
             questionBox.top - pad,
@@ -224,6 +239,6 @@ object AnswerOptionFinder {
         if (interLeft >= interRight || interTop >= interBottom) return false
         val interArea = (interRight - interLeft).toLong() * (interBottom - interTop).toLong()
         val boxArea = (box.width().toLong() * box.height().toLong()).coerceAtLeast(1L)
-        return interArea.toFloat() / boxArea.toFloat() > 0.2f
+        return interArea.toFloat() / boxArea.toFloat() > 0.25f
     }
 }

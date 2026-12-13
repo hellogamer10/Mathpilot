@@ -71,14 +71,15 @@ class ScannerSessionRepository {
 
     fun publishSolution(
         result: MathSolveResult.Success,
-        highlights: List<String>
+        highlights: List<String>,
+        statusDetail: String? = null
     ) {
         _snapshot.update {
             it.copy(
                 status = ScannerStatus.RESULT_FOUND,
                 latestResult = result,
                 detectedHighlights = highlights.take(4),
-                statusDetail = null,
+                statusDetail = statusDetail,
                 lastScanAtMillis = System.currentTimeMillis()
             )
         }

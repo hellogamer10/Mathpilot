@@ -18,6 +18,7 @@ import kotlin.math.min
 
 internal data class OcrExtractionOutput(
     val lines: List<Pair<String, Rect?>>,
+    val lineConfidences: Map<String, Float>,
     val answerTokens: List<OcrBoxedText>,
     val bitmapWidth: Int,
     val bitmapHeight: Int,
@@ -26,11 +27,12 @@ internal data class OcrExtractionOutput(
 
 /**
  * Memory-conscious OCR helper optimized for 2 GB RAM devices:
- * - Computes a fast 64-point luma fingerprint on the raw Image buffer before allocating a Bitmap.
- * - Skips identical frames without waking ML Kit.
+ * - Uses a 16x24 luma fingerprint on the raw Image buffer so even small digit changes
+ *   (e.g. 5x12 -> 5x13) trigger recognition while static screens skip ML Kit.
  * - Filters out MathPilot's own floating overlay bounds and the top status bar.
- * - Merges same-row horizontal OCR tiles (e.g. [14] [+] [27] [=] [?]) into unified expressions.
- * - Handles Image rowStride padding cleanly and recycles Bitmaps immediately after OCR.
+ * - Merges same-row horizontal OCR tiles (including small operators like ×, -, =) into expressions.
+ * - Preserves ML Kit recognition confidences and reconstructs split negative answer tokens.
+ * - Recycles Bitmaps immediately after OCR.
  */
 internal class FrameOcrProcessor {
 
@@ -63,19 +65,19 @@ internal class FrameOcrProcessor {
         overlayRectInBitmap: Rect? = null
     ): OcrExtractionOutput {
         val plane = image.planes.firstOrNull()
-            ?: return OcrExtractionOutput(emptyList(), emptyList(), 0, 0, skippedDuplicate = false)
+            ?: return OcrExtractionOutput(emptyList(), emptyMap(), emptyList(), 0, 0, skippedDuplicate = false)
         val buffer = plane.buffer
         val pixelStride = plane.pixelStride
         val rowStride = plane.rowStride
         val width = image.width
         val height = image.height
         if (width <= 0 || height <= 0) {
-            return OcrExtractionOutput(emptyList(), emptyList(), 0, 0, skippedDuplicate = false)
+            return OcrExtractionOutput(emptyList(), emptyMap(), emptyList(), 0, 0, skippedDuplicate = false)
         }
 
         val fingerprint = computeFingerprint(buffer, width, height, pixelStride, rowStride)
         if (!forceScan && lastFrameFingerprint != null && lastFrameFingerprint == fingerprint) {
-            return OcrExtractionOutput(emptyList(), emptyList(), width, height, skippedDuplicate = true)
+            return OcrExtractionOutput(emptyList(), emptyMap(), emptyList(), width, height, skippedDuplicate = true)
         }
         lastFrameFingerprint = fingerprint
 
@@ -106,7 +108,6 @@ internal class FrameOcrProcessor {
         val fullBitmap = Bitmap.createBitmap(paddedWidth, height, Bitmap.Config.ARGB_8888)
         fullBitmap.copyPixelsFromBuffer(buffer)
 
-        // Crop away row padding if present
         val cropped = if (paddedWidth != width) {
             val c = Bitmap.createBitmap(fullBitmap, 0, 0, width, height)
             fullBitmap.recycle()
@@ -115,10 +116,10 @@ internal class FrameOcrProcessor {
             fullBitmap
         }
 
-        // Downscale oversized 1440p/4K captures to max 1280px edge to stay lean on 2 GB RAM
+        // Keep up to 1600px edge so 720p phones run at native 1:1 resolution and 1080p symbols stay crisp
         val maxEdge = maxOf(cropped.width, cropped.height)
-        return if (maxEdge > 1280) {
-            val scale = 1280f / maxEdge.toFloat()
+        return if (maxEdge > MAX_CAPTURE_EDGE_PX) {
+            val scale = MAX_CAPTURE_EDGE_PX.toFloat() / maxEdge.toFloat()
             val targetW = (cropped.width * scale).toInt().coerceAtLeast(1)
             val targetH = (cropped.height * scale).toInt().coerceAtLeast(1)
             val scaled = Bitmap.createScaledBitmap(cropped, targetW, targetH, true)
@@ -137,8 +138,8 @@ internal class FrameOcrProcessor {
         rowStride: Int
     ): Long {
         var hash = -0x340d631b7bdddcdbL
-        val stepX = (width / 8).coerceAtLeast(1)
-        val stepY = (height / 8).coerceAtLeast(1)
+        val stepX = (width / 16).coerceAtLeast(1)
+        val stepY = (height / 24).coerceAtLeast(1)
         val limit = buffer.limit()
         var y = stepY / 2
         while (y < height) {
@@ -149,7 +150,7 @@ internal class FrameOcrProcessor {
                     val r = buffer.get(offset).toInt() and 0xFF
                     val g = buffer.get(offset + 1).toInt() and 0xFF
                     val b = buffer.get(offset + 2).toInt() and 0xFF
-                    val bucket = ((r * 30 + g * 59 + b * 11) / 100) shr 4
+                    val bucket = ((r * 30 + g * 59 + b * 11) / 100) shr 2
                     hash = (hash xor bucket.toLong()) * 0x100000001b3L
                 }
                 x += stepX
@@ -165,8 +166,9 @@ internal class FrameOcrProcessor {
         bitmapHeight: Int,
         overlayRectInBitmap: Rect?
     ): OcrExtractionOutput {
-        val statusBarBottom = (bitmapHeight * 0.052f).toInt()
+        val statusBarBottom = (bitmapHeight * 0.036f).toInt()
         val rawLines = ArrayList<Pair<String, Rect?>>(visionText.textBlocks.size * 2)
+        val confidences = HashMap<String, Float>()
         val answerTokens = ArrayList<OcrBoxedText>(visionText.textBlocks.size * 4)
 
         for (block in visionText.textBlocks) {
@@ -177,23 +179,57 @@ internal class FrameOcrProcessor {
                 if (isExcludedBox(lineBox, statusBarBottom, overlayRectInBitmap)) continue
 
                 rawLines.add(text to lineBox)
+                if (line.confidence > 0f) {
+                    confidences[text] = max(confidences[text] ?: 0f, line.confidence)
+                }
                 answerTokens.add(OcrBoxedText(text, lineBox, isStandaloneElement = false))
 
+                val lineElements = ArrayList<Pair<String, Rect>>()
                 for (element in line.elements) {
                     val elText = element.text.trim()
                     val elBox = element.boundingBox
                     if (elText.isNotEmpty() && !isExcludedBox(elBox, statusBarBottom, overlayRectInBitmap)) {
                         answerTokens.add(OcrBoxedText(elText, elBox, isStandaloneElement = true))
+                        if (elBox != null) {
+                            lineElements.add(elText to elBox)
+                        }
+                    }
+                }
+
+                // Reconstruct split negative signs (e.g. "-" followed closely by "7" -> "-7")
+                for (idx in 0 until lineElements.size - 1) {
+                    val (currTxt, currBox) = lineElements[idx]
+                    val (nextTxt, nextBox) = lineElements[idx + 1]
+                    if ((currTxt == "-" || currTxt == "−") && nextTxt.firstOrNull()?.isDigit() == true) {
+                        val gap = nextBox.left - currBox.right
+                        if (gap <= max(currBox.height(), nextBox.height()) * 1.2f) {
+                            val combinedRect = Rect(currBox).apply { union(nextBox) }
+                            answerTokens.add(
+                                OcrBoxedText(
+                                    text = "-$nextTxt",
+                                    boundingBox = combinedRect,
+                                    isStandaloneElement = true
+                                )
+                            )
+                        }
                     }
                 }
             }
         }
 
         val mergedRows = mergeSameRowLines(rawLines)
+        for ((mergedText, _) in mergedRows) {
+            if (!confidences.containsKey(mergedText)) {
+                val parts = rawLines.filter { mergedText.contains(it.first) }
+                val avgConf = parts.mapNotNull { confidences[it.first] }.takeIf { it.isNotEmpty() }?.average()?.toFloat()
+                if (avgConf != null) confidences[mergedText] = avgConf
+            }
+        }
         val combinedLines = (mergedRows + rawLines).distinctBy { "${it.first}@${it.second?.toShortString()}" }
 
         return OcrExtractionOutput(
             lines = combinedLines,
+            lineConfidences = confidences,
             answerTokens = answerTokens,
             bitmapWidth = bitmapWidth,
             bitmapHeight = bitmapHeight,
@@ -236,9 +272,11 @@ internal class FrameOcrProcessor {
     }
 
     companion object {
+        const val MAX_CAPTURE_EDGE_PX = 1600
+
         /**
          * Merges horizontally adjacent OCR lines that sit on the same visual row
-         * (common when quiz UIs render numbers/operators in separate rounded tiles).
+         * (common when quiz UIs render numbers and operators in separate tiles).
          */
         internal fun mergeSameRowLines(lines: List<Pair<String, Rect?>>): List<Pair<String, Rect?>> {
             val boxed = lines.mapNotNull { (txt, box) ->
@@ -250,9 +288,11 @@ internal class FrameOcrProcessor {
             val rows = mutableListOf<MutableList<Pair<String, Rect>>>()
             for (item in sortedByY) {
                 val targetRow = rows.firstOrNull { row ->
-                    val refBox = row.first().second
-                    val avgH = (refBox.height() + item.second.height()) / 2f
-                    abs(refBox.centerY() - item.second.centerY()) <= avgH * 0.55f
+                    row.any { (_, refBox) ->
+                        val maxH = max(refBox.height(), item.second.height()).toFloat()
+                        val verticalOverlap = min(refBox.bottom, item.second.bottom) > max(refBox.top, item.second.top)
+                        verticalOverlap || abs(refBox.centerY() - item.second.centerY()) <= maxH * 0.70f
+                    }
                 }
                 if (targetRow != null) {
                     targetRow.add(item)
@@ -265,15 +305,14 @@ internal class FrameOcrProcessor {
             for (row in rows) {
                 if (row.size < 2) continue
                 val ordered = row.sortedBy { it.second.left }
-                val avgH = ordered.map { it.second.height() }.average().toFloat()
-                // Only merge adjacent items that are reasonably close horizontally
+                val maxH = ordered.maxOf { it.second.height() }.toFloat()
                 val clusters = mutableListOf<MutableList<Pair<String, Rect>>>()
                 var current = mutableListOf(ordered.first())
                 for (i in 1 until ordered.size) {
                     val prev = current.last()
                     val next = ordered[i]
                     val gap = next.second.left - prev.second.right
-                    if (gap <= avgH * 3.0f) {
+                    if (gap <= maxH * 4.0f) {
                         current.add(next)
                     } else {
                         clusters.add(current)

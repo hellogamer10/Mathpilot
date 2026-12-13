@@ -110,6 +110,43 @@ class MathEngineTest {
         assertSolved("12 x 4 = ?", "48")
     }
 
+    @Test
+    fun `multiplication variants, number words, and multi-term sums solve accurately`() {
+        assertSolved("five time twelve", "60")
+        assertSolved("5 times 12", "60")
+        assertSolved("5 x 12", "60")
+        assertSolved("5x12", "60")
+        assertSolved("5x 12", "60")
+        assertSolved("5 x12", "60")
+        assertSolved("5 ✕ 12", "60")
+        assertSolved("5 ✖ 12", "60")
+        assertSolved("5 x (6 + 6)", "60")
+        assertSolved("110+199+6836", "7145")
+        assertSolved("one hundred and twenty-five plus seventy-five", "200")
+        assertSolved("product of five and twelve", "60")
+    }
+
+    @Test
+    fun `ignores text before question and preserves high OCR confidence`() {
+        val cases = listOf(
+            "Question 3: 5 times 12" to "60",
+            "Level 2 - five time twelve" to "60",
+            "Tap the correct answer: 110+199+6836" to "7145",
+            "Please solve 5x 12 right now" to "60",
+            "Round 4: What is twenty-four times three?" to "72",
+            "Select the right one: 5 × 12 = ?" to "60"
+        )
+        for ((input, expected) in cases) {
+            val candidate = MathCandidateExtractor.extractBestCandidate(listOf(input to null))
+            assertTrue("Expected candidate for '$input'", candidate != null)
+            assertEquals(expected, candidate!!.solution.answer)
+            assertTrue(
+                "Expected high confidence >= 0.90 for '$input', got ${candidate.solution.confidence}",
+                (candidate.solution.confidence ?: 0f) >= 0.90f
+            )
+        }
+    }
+
     private fun assertSolved(input: String, expectedAnswer: String) {
         val result = MathEngine.solve(input)
         assertTrue("Expected Success for '$input', got $result", result is MathSolveResult.Success)

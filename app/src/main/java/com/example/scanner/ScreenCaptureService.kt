@@ -11,6 +11,7 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.content.res.Configuration
 import android.graphics.PixelFormat
+import android.graphics.Rect
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
 import android.media.ImageReader
@@ -292,8 +293,9 @@ class ScreenCaptureService : Service() {
 
     private fun boundResolution(w: Int, h: Int): Pair<Int, Int> {
         val maxDim = maxOf(w, h)
-        if (maxDim <= 1280) return w.coerceAtLeast(1) to h.coerceAtLeast(1)
-        val scale = 1280f / maxDim.toFloat()
+        val cap = FrameOcrProcessor.MAX_CAPTURE_EDGE_PX
+        if (maxDim <= cap) return w.coerceAtLeast(1) to h.coerceAtLeast(1)
+        val scale = cap.toFloat() / maxDim.toFloat()
         return (w * scale).toInt().coerceAtLeast(1) to (h * scale).toInt().coerceAtLeast(1)
     }
 
@@ -387,14 +389,21 @@ class ScreenCaptureService : Service() {
                     lines = ocrOutput.lines,
                     source = ProblemSource.SCREEN_SCAN,
                     frameWidth = ocrOutput.bitmapWidth,
-                    frameHeight = ocrOutput.bitmapHeight
+                    frameHeight = ocrOutput.bitmapHeight,
+                    lineConfidences = ocrOutput.lineConfidences
                 )
             }
 
             val best = candidates.firstOrNull()
             if (best != null) {
                 val highlights = candidates.map { it.solution.interpretedExpression }
-                app.scannerSessionRepository.publishSolution(best.solution, highlights)
+                val a11yConnected = AccessibilityServiceState.isConnected.value
+                val hintIfNoA11y = if (currentSettings.autoSelectAnswerEnabled && !a11yConnected) {
+                    "Enable \"MathPilot Auto-Select\" in Accessibility settings to tap answers automatically."
+                } else {
+                    null
+                }
+                app.scannerSessionRepository.publishSolution(best.solution, highlights, hintIfNoA11y)
 
                 val solutionKey = "${best.solution.interpretedExpression}=${best.solution.answer}"
                 if (currentSettings.saveHistoryEnabled && solutionKey != lastSavedSolutionKey) {
@@ -402,9 +411,7 @@ class ScreenCaptureService : Service() {
                     app.historyRepository.saveSolution(best.solution)
                 }
 
-                if (currentSettings.autoSelectAnswerEnabled &&
-                    AccessibilityServiceState.isConnected.value
-                ) {
+                if (currentSettings.autoSelectAnswerEnabled && a11yConnected) {
                     val overlayScreenRect = overlayController?.getOverlayBoundsOnScreen()
                     val match = withContext(Dispatchers.Default) {
                         AnswerOptionFinder.findBestAnswerOption(
@@ -419,10 +426,13 @@ class ScreenCaptureService : Service() {
                         )
                     }
 
+                    var selectedLabel: String? = null
+                    var inCooldown = false
+
                     if (match != null) {
                         val sig = "${best.solution.interpretedExpression}=>${match.screenX.toInt() / 24},${match.screenY.toInt() / 24}"
                         val now = System.currentTimeMillis()
-                        val inCooldown = sig == lastTapSignature && (now - lastTapAtMillis) < 1600L
+                        inCooldown = sig == lastTapSignature && (now - lastTapAtMillis) < 1600L
 
                         if (!inCooldown) {
                             val tapped = AccessibilityServiceState.tapAt(match.screenX, match.screenY)
@@ -430,20 +440,51 @@ class ScreenCaptureService : Service() {
                                 lastTapSignature = sig
                                 lastTapAtMillis = System.currentTimeMillis()
                                 cooldownRetryCount = 0
-                                if (currentSettings.autoCalculateFromStart) {
-                                    lastSavedSolutionKey = null
-                                    frameProcessor.resetDeduplication()
-                                    app.scannerSessionRepository.resetForNextCalculation(match.matchedText)
-                                    return true
-                                } else {
-                                    app.scannerSessionRepository.publishSelectedOnly(match.matchedText)
-                                }
+                                selectedLabel = match.matchedText
                             }
-                        } else if (currentSettings.autoCalculateFromStart && cooldownRetryCount < 2) {
-                            cooldownRetryCount++
-                            frameProcessor.resetDeduplication()
-                            return true
                         }
+                    }
+
+                    // Fallback: inspect Accessibility node tree directly if OCR tap didn't match/complete
+                    if (selectedLabel == null && !inCooldown) {
+                        val questionScreenRect = best.boundingBox?.let { qBox ->
+                            if (ocrOutput.bitmapWidth > 0 && ocrOutput.bitmapHeight > 0) {
+                                val sx = displayWidth.toFloat() / ocrOutput.bitmapWidth.toFloat()
+                                val sy = displayHeight.toFloat() / ocrOutput.bitmapHeight.toFloat()
+                                Rect(
+                                    (qBox.left * sx).toInt(),
+                                    (qBox.top * sy).toInt(),
+                                    (qBox.right * sx).toInt(),
+                                    (qBox.bottom * sy).toInt()
+                                )
+                            } else null
+                        }
+                        val nodeLabel = AccessibilityServiceState.findAndClickAnswerNode(
+                            solution = best.solution,
+                            questionScreenRect = questionScreenRect,
+                            overlayScreenRect = overlayScreenRect
+                        )
+                        if (nodeLabel != null) {
+                            lastTapSignature = "${best.solution.interpretedExpression}=>node:$nodeLabel"
+                            lastTapAtMillis = System.currentTimeMillis()
+                            cooldownRetryCount = 0
+                            selectedLabel = nodeLabel
+                        }
+                    }
+
+                    if (selectedLabel != null) {
+                        if (currentSettings.autoCalculateFromStart) {
+                            lastSavedSolutionKey = null
+                            frameProcessor.resetDeduplication()
+                            app.scannerSessionRepository.resetForNextCalculation(selectedLabel)
+                            return true
+                        } else {
+                            app.scannerSessionRepository.publishSelectedOnly(selectedLabel)
+                        }
+                    } else if (inCooldown && currentSettings.autoCalculateFromStart && cooldownRetryCount < 2) {
+                        cooldownRetryCount++
+                        frameProcessor.resetDeduplication()
+                        return true
                     }
                 }
             } else {

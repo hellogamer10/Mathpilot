@@ -1,0 +1,81 @@
+<resources>
+    <string name="app_name">MathPilot</string>
+    <string name="tagline">Offline Screen Math &amp; Equation Solver</string>
+
+    <!-- Navigation -->
+    <string name="nav_home">Home</string>
+    <string name="nav_scanner">Scanner</string>
+    <string name="nav_history">History</string>
+    <string name="nav_settings">Settings</string>
+
+    <!-- Home -->
+    <string name="home_scan_screen">Scan Screen</string>
+    <string name="home_enter_problem">Enter Problem</string>
+    <string name="home_recent_title">Recent Calculations</string>
+    <string name="home_recent_empty">No solved problems yet. Scan your screen or type a math problem to begin.</string>
+    <string name="home_quick_settings">Quick Controls</string>
+    <string name="home_view_all">View All</string>
+
+    <!-- Scanner -->
+    <string name="scanner_start">Start Scanning</string>
+    <string name="scanner_pause">Pause</string>
+    <string name="scanner_resume">Resume</string>
+    <string name="scanner_stop">Stop</string>
+    <string name="scanner_scan_now">Scan Now</string>
+    <string name="scanner_manual_hint">e.g. 2x + 3 = 7, 25% of 200, 3/4 + 1/2</string>
+    <string name="scanner_solve_button">Solve</string>
+    <string name="scanner_permission_title">Screen Capture &amp; Overlay Permissions</string>
+    <string name="scanner_permission_desc">MathPilot captures your screen only after you approve the Android system prompt. Frames are processed locally on-device and discarded immediately—never saved or uploaded.</string>
+    <string name="scanner_overlay_grant">Grant Overlay</string>
+    <string name="scanner_overlay_granted">Overlay Active Ready</string>
+    <string name="scanner_notif_grant">Allow Notifications</string>
+
+    <!-- Scanner States -->
+    <string name="status_ready">Ready</string>
+    <string name="status_requesting">Requesting permission</string>
+    <string name="status_scanning">Scanning</string>
+    <string name="status_recognising">Recognising</string>
+    <string name="status_solving">Solving</string>
+    <string name="status_result_found">Result found</string>
+    <string name="status_no_question">No question detected</string>
+    <string name="status_failed">Recognition failed</string>
+    <string name="status_paused">Paused</string>
+
+    <!-- Results -->
+    <string name="result_title">Solution</string>
+    <string name="result_recognised">Recognised Question</string>
+    <string name="result_interpreted">Interpreted Expression</string>
+    <string name="result_answer">Answer</string>
+    <string name="result_steps">Step-by-Step Solution</string>
+    <string name="result_confidence">OCR Confidence</string>
+    <string name="result_correct_ocr">Edit / Correct OCR</string>
+    <string name="result_recalculate">Recalculate</string>
+    <string name="result_copy">Copy</string>
+    <string name="result_copied">Copied to clipboard</string>
+    <string name="result_rescan">Rescan</string>
+
+    <!-- History -->
+    <string name="history_search_hint">Search problems or answers</string>
+    <string name="history_clear_all">Clear All</string>
+    <string name="history_clear_confirm_title">Clear calculation history?</string>
+    <string name="history_clear_confirm_body">This removes all saved expressions and step-by-step explanations from local storage.</string>
+    <string name="history_empty">Your solved math history will appear here.</string>
+
+    <!-- Settings -->
+    <string name="settings_theme">Appearance</string>
+    <string name="settings_interval">Scan Interval</string>
+    <string name="settings_overlay">Floating Overlay</string>
+    <string name="settings_haptics">Haptic Feedback</string>
+    <string name="settings_history">History Storage</string>
+    <string name="settings_privacy_title">Offline Privacy Guarantee</string>
+    <string name="settings_privacy_body">100% offline. No internet permission is declared in AndroidManifest.xml. Screenshots are analyzed in memory using bundled ML Kit OCR and immediately released.</string>
+    <string name="settings_about_title">About MathPilot</string>
+    <string name="settings_about_body">MathPilot v1.0 • Native Kotlin Engine • Engineered for Android 10–16 and 2 GB RAM devices.</string>
+
+    <!-- Foreground Service Notification -->
+    <string name="fgs_channel_name">MathPilot Screen Scanner</string>
+    <string name="fgs_channel_desc">Active while screen math scanning is enabled</string>
+    <string name="fgs_notif_title">MathPilot Scanner Active</string>
+    <string name="fgs_notif_text">Scanning screen every %1$ds • Local offline OCR</string>
+    <string name="fgs_notif_paused">MathPilot Scanner Paused</string>
+</resources>

@@ -1,0 +1,466 @@
+package com.example
+
+import android.Manifest
+import android.annotation.SuppressLint
+import android.app.Activity
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.media.projection.MediaProjectionManager
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.provider.Settings
+import android.view.HapticFeedbackConstants
+import android.widget.Toast
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Home
+import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.outlined.Home
+import androidx.compose.material.icons.outlined.Settings
+import androidx.compose.ui.res.painterResource
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.NavigationRail
+import androidx.compose.material3.NavigationRailItem
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.viewmodel.compose.viewModel
+import androidx.navigation.NavGraph.Companion.findStartDestination
+import androidx.navigation.compose.NavHost
+import androidx.navigation.compose.composable
+import androidx.navigation.compose.currentBackStackEntryAsState
+import androidx.navigation.compose.rememberNavController
+import com.example.data.ThemeMode
+import com.example.scanner.FloatingOverlayController
+import com.example.scanner.ScreenCaptureService
+import com.example.ui.MathPilotViewModel
+import com.example.ui.screens.HistoryScreen
+import com.example.ui.screens.HomeScreen
+import com.example.ui.screens.ScannerScreen
+import com.example.ui.screens.SettingsScreen
+import com.example.ui.theme.MathPilotTheme
+
+object Routes {
+    const val HOME = "home"
+    const val SCANNER = "scanner"
+    const val HISTORY = "history"
+    const val SETTINGS = "settings"
+}
+
+private sealed interface NavIconSource {
+    data class Vector(val selected: ImageVector, val unselected: ImageVector) : NavIconSource
+    data class Drawable(val resId: Int) : NavIconSource
+}
+
+private data class NavDestination(
+    val route: String,
+    val labelRes: Int,
+    val icon: NavIconSource,
+    val testTag: String
+)
+
+private val Destinations = listOf(
+    NavDestination(Routes.HOME, R.string.nav_home, NavIconSource.Vector(Icons.Filled.Home, Icons.Outlined.Home), "nav_home"),
+    NavDestination(Routes.SCANNER, R.string.nav_scanner, NavIconSource.Drawable(R.drawable.ic_scanner), "nav_scanner"),
+    NavDestination(Routes.HISTORY, R.string.nav_history, NavIconSource.Drawable(R.drawable.ic_history), "nav_history"),
+    NavDestination(Routes.SETTINGS, R.string.nav_settings, NavIconSource.Vector(Icons.Filled.Settings, Icons.Outlined.Settings), "nav_settings")
+)
+
+class MainActivity : ComponentActivity() {
+
+    private var pendingOpenResult by mutableStateOf(false)
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
+        pendingOpenResult = intent?.getBooleanExtra(FloatingOverlayController.EXTRA_OPEN_RESULT, false) == true
+
+        setContent {
+            val viewModel: MathPilotViewModel = viewModel()
+            val settings by viewModel.settings.collectAsStateWithLifecycle()
+
+            MathPilotTheme(themeMode = settings.themeMode) {
+                MathPilotRoot(
+                    viewModel = viewModel,
+                    openScannerFromIntent = pendingOpenResult,
+                    onIntentConsumed = { pendingOpenResult = false }
+                )
+            }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        if (intent.getBooleanExtra(FloatingOverlayController.EXTRA_OPEN_RESULT, false)) {
+            pendingOpenResult = true
+        }
+    }
+}
+
+@SuppressLint("UnusedBoxWithConstraintsScope")
+@Composable
+fun MathPilotRoot(
+    viewModel: MathPilotViewModel,
+    openScannerFromIntent: Boolean = false,
+    onIntentConsumed: () -> Unit = {}
+) {
+    val context = LocalContext.current
+    val view = LocalView.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val navController = rememberNavController()
+
+    val settings by viewModel.settings.collectAsStateWithLifecycle()
+    val scannerSnapshot by viewModel.scannerSnapshot.collectAsStateWithLifecycle()
+    val historyEntries by viewModel.historyEntries.collectAsStateWithLifecycle()
+    val searchQuery by viewModel.searchQuery.collectAsStateWithLifecycle()
+    val manualInput by viewModel.manualInput.collectAsStateWithLifecycle()
+    val manualError by viewModel.manualError.collectAsStateWithLifecycle()
+    val activeSolution by viewModel.activeSolution.collectAsStateWithLifecycle()
+
+    var hasOverlayPermission by remember { mutableStateOf(Settings.canDrawOverlays(context)) }
+    var hasNotificationPermission by remember { mutableStateOf(checkNotificationPermission(context)) }
+
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                hasOverlayPermission = Settings.canDrawOverlays(context)
+                hasNotificationPermission = checkNotificationPermission(context)
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    val mediaProjectionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode == Activity.RESULT_OK && result.data != null) {
+            val serviceIntent = ScreenCaptureService.startCaptureIntent(
+                context = context,
+                resultCode = result.resultCode,
+                data = result.data!!
+            )
+            ContextCompat.startForegroundService(context, serviceIntent)
+        } else {
+            viewModel.onPermissionDenied()
+        }
+    }
+
+    val notificationLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        hasNotificationPermission = granted || Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU
+    }
+
+    fun launchScreenCaptureFlow() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !hasNotificationPermission) {
+            notificationLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+        viewModel.onPermissionRequestStarted()
+        val mgr = context.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+        mediaProjectionLauncher.launch(mgr.createScreenCaptureIntent())
+    }
+
+    fun openOverlayPermissionSettings() {
+        val intent = Intent(
+            Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+            Uri.parse("package:${context.packageName}")
+        )
+        runCatching { context.startActivity(intent) }
+    }
+
+    fun navigateTopLevel(route: String) {
+        navController.navigate(route) {
+            popUpTo(navController.graph.findStartDestination().id) {
+                saveState = true
+            }
+            launchSingleTop = true
+            restoreState = true
+        }
+    }
+
+    fun copyToClipboard(text: String) {
+        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        cm.setPrimaryClip(ClipData.newPlainText("MathPilot Answer", text))
+        if (settings.hapticFeedbackEnabled) {
+            view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+        }
+        Toast.makeText(context, context.getString(R.string.result_copied), Toast.LENGTH_SHORT).show()
+    }
+
+    LaunchedEffect(openScannerFromIntent) {
+        if (openScannerFromIntent) {
+            navigateTopLevel(Routes.SCANNER)
+            onIntentConsumed()
+        }
+    }
+
+    val navBackStackEntry by navController.currentBackStackEntryAsState()
+    val currentRoute = navBackStackEntry?.destination?.route ?: Routes.HOME
+
+    BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+        val useRail = maxWidth >= 600.dp
+
+        Scaffold(
+            modifier = Modifier.fillMaxSize(),
+            containerColor = MaterialTheme.colorScheme.background,
+            contentWindowInsets = WindowInsets.safeDrawing,
+            bottomBar = {
+                if (!useRail) {
+                    NavigationBar(
+                        containerColor = MaterialTheme.colorScheme.surface,
+                        windowInsets = WindowInsets.navigationBars
+                    ) {
+                        Destinations.forEach { dest ->
+                            val selected = currentRoute == dest.route
+                            NavigationBarItem(
+                                selected = selected,
+                                onClick = { navigateTopLevel(dest.route) },
+                                icon = {
+                                    when (val iconSrc = dest.icon) {
+                                        is NavIconSource.Vector -> Icon(
+                                            imageVector = if (selected) iconSrc.selected else iconSrc.unselected,
+                                            contentDescription = stringResource(dest.labelRes)
+                                        )
+                                        is NavIconSource.Drawable -> Icon(
+                                            painter = painterResource(id = iconSrc.resId),
+                                            contentDescription = stringResource(dest.labelRes)
+                                        )
+                                    }
+                                },
+                                label = { Text(stringResource(dest.labelRes)) },
+                                modifier = Modifier.testTag(dest.testTag)
+                            )
+                        }
+                    }
+                }
+            }
+        ) { innerPadding ->
+            Row(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(innerPadding)
+            ) {
+                if (useRail) {
+                    NavigationRail(
+                        containerColor = MaterialTheme.colorScheme.surface
+                    ) {
+                        Destinations.forEach { dest ->
+                            val selected = currentRoute == dest.route
+                            NavigationRailItem(
+                                selected = selected,
+                                onClick = { navigateTopLevel(dest.route) },
+                                icon = {
+                                    when (val iconSrc = dest.icon) {
+                                        is NavIconSource.Vector -> Icon(
+                                            imageVector = if (selected) iconSrc.selected else iconSrc.unselected,
+                                            contentDescription = stringResource(dest.labelRes)
+                                        )
+                                        is NavIconSource.Drawable -> Icon(
+                                            painter = painterResource(id = iconSrc.resId),
+                                            contentDescription = stringResource(dest.labelRes)
+                                        )
+                                    }
+                                },
+                                label = { Text(stringResource(dest.labelRes)) },
+                                modifier = Modifier.testTag(dest.testTag)
+                            )
+                        }
+                    }
+                }
+
+                NavHost(
+                    navController = navController,
+                    startDestination = Routes.HOME,
+                    modifier = Modifier.weight(1f)
+                ) {
+                    composable(Routes.HOME) {
+                        HomeScreen(
+                            scannerSnapshot = scannerSnapshot,
+                            settings = settings,
+                            recentHistory = historyEntries,
+                            activeSolution = activeSolution,
+                            onScanScreenClick = {
+                                navigateTopLevel(Routes.SCANNER)
+                                if (!scannerSnapshot.isCaptureActive) {
+                                    launchScreenCaptureFlow()
+                                }
+                            },
+                            onEnterProblemClick = { navigateTopLevel(Routes.SCANNER) },
+                            onViewAllHistoryClick = { navigateTopLevel(Routes.HISTORY) },
+                            onHistoryItemClick = { entry ->
+                                viewModel.selectHistoryEntry(entry)
+                                navigateTopLevel(Routes.SCANNER)
+                            },
+                            onCycleScanInterval = {
+                                val next = when (settings.scanIntervalSeconds) {
+                                    2 -> 5
+                                    5 -> 10
+                                    10 -> 15
+                                    15 -> 30
+                                    else -> 2
+                                }
+                                viewModel.setScanIntervalSeconds(next)
+                            },
+                            onToggleOverlay = {
+                                viewModel.setOverlayEnabled(!settings.overlayEnabled)
+                            },
+                            onToggleTheme = {
+                                val nextTheme = if (settings.themeMode == ThemeMode.DARK) {
+                                    ThemeMode.LIGHT
+                                } else {
+                                    ThemeMode.DARK
+                                }
+                                viewModel.setThemeMode(nextTheme)
+                            },
+                            onOpenSettings = { navigateTopLevel(Routes.SETTINGS) }
+                        )
+                    }
+
+                    composable(Routes.SCANNER) {
+                        ScannerScreen(
+                            scannerSnapshot = scannerSnapshot,
+                            manualInput = manualInput,
+                            manualError = manualError,
+                            activeSolution = activeSolution,
+                            hasOverlayPermission = hasOverlayPermission,
+                            hasNotificationPermission = hasNotificationPermission,
+                            scanIntervalSeconds = settings.scanIntervalSeconds,
+                            onStartScanning = { launchScreenCaptureFlow() },
+                            onPauseResume = {
+                                context.startService(
+                                    ScreenCaptureService.controlIntent(
+                                        context,
+                                        ScreenCaptureService.ACTION_TOGGLE_PAUSE
+                                    )
+                                )
+                            },
+                            onStopScanning = {
+                                context.startService(
+                                    ScreenCaptureService.controlIntent(
+                                        context,
+                                        ScreenCaptureService.ACTION_STOP
+                                    )
+                                )
+                            },
+                            onScanNow = {
+                                context.startService(
+                                    ScreenCaptureService.controlIntent(
+                                        context,
+                                        ScreenCaptureService.ACTION_SCAN_NOW
+                                    )
+                                )
+                            },
+                            onRequestOverlayPermission = { openOverlayPermissionSettings() },
+                            onRequestNotificationPermission = {
+                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                    notificationLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                                }
+                            },
+                            onManualInputChange = viewModel::updateManualInput,
+                            onAppendToken = viewModel::appendToken,
+                            onSolveManual = {
+                                if (settings.hapticFeedbackEnabled) {
+                                    view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                                }
+                                viewModel.solveManualExpression()
+                            },
+                            onCopyAnswer = ::copyToClipboard,
+                            onCorrectOcrExpression = viewModel::correctOcrAndSolve
+                        )
+                    }
+
+                    composable(Routes.HISTORY) {
+                        HistoryScreen(
+                            entries = historyEntries,
+                            searchQuery = searchQuery,
+                            onSearchQueryChange = viewModel::updateSearchQuery,
+                            onSelectEntry = { entry ->
+                                viewModel.selectHistoryEntry(entry)
+                                navigateTopLevel(Routes.SCANNER)
+                            },
+                            onCopyAnswer = ::copyToClipboard,
+                            onDeleteEntry = viewModel::deleteHistoryEntry,
+                            onClearAll = viewModel::clearAllHistory
+                        )
+                    }
+
+                    composable(Routes.SETTINGS) {
+                        SettingsScreen(
+                            settings = settings,
+                            hasOverlayPermission = hasOverlayPermission,
+                            isCaptureActive = scannerSnapshot.isCaptureActive,
+                            isOverlayVisible = scannerSnapshot.isOverlayVisible,
+                            onThemeModeChange = viewModel::setThemeMode,
+                            onScanIntervalChange = viewModel::setScanIntervalSeconds,
+                            onOverlayEnabledChange = viewModel::setOverlayEnabled,
+                            onRequestOverlayPermission = { openOverlayPermissionSettings() },
+                            onToggleOverlayVisibilityNow = {
+                                val action = if (scannerSnapshot.isOverlayVisible) {
+                                    ScreenCaptureService.ACTION_HIDE_OVERLAY
+                                } else {
+                                    ScreenCaptureService.ACTION_SHOW_OVERLAY
+                                }
+                                context.startService(ScreenCaptureService.controlIntent(context, action))
+                            },
+                            onHapticsChange = viewModel::setHapticFeedbackEnabled,
+                            onSaveHistoryChange = viewModel::setSaveHistoryEnabled,
+                            onClearHistoryClick = {
+                                viewModel.clearAllHistory()
+                                Toast.makeText(context, "History cleared", Toast.LENGTH_SHORT).show()
+                            }
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+private fun checkNotificationPermission(context: Context): Boolean {
+    return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.POST_NOTIFICATIONS
+        ) == PackageManager.PERMISSION_GRANTED
+    } else {
+        true
+    }
+}

@@ -4,7 +4,9 @@ import android.app.Application
 import android.content.ComponentCallbacks2
 import com.example.data.HistoryRepository
 import com.example.data.SettingsRepository
+import com.example.knowledge.AiProviderManager
 import com.example.scanner.ScannerSessionRepository
+import com.example.security.SecureKeyStore
 
 /**
  * Lightweight Application container without DI framework reflection overhead.
@@ -15,6 +17,8 @@ class MathPilotApp : Application() {
     val settingsRepository: SettingsRepository by lazy { SettingsRepository(this) }
     val historyRepository: HistoryRepository by lazy { HistoryRepository(this) }
     val scannerSessionRepository: ScannerSessionRepository by lazy { ScannerSessionRepository() }
+    val secureKeyStore: SecureKeyStore by lazy { SecureKeyStore(this) }
+    val aiProviderManager: AiProviderManager by lazy { AiProviderManager(secureKeyStore) }
 
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)

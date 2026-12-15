@@ -18,5 +18,14 @@ data class AppSettings(
     val autoCalculateFromStart: Boolean = true,
     val offlineOnlyMode: Boolean = false,
     val angleUnitDegrees: Boolean = true,
-    val selectedSubject: SubjectCategory = SubjectCategory.AUTO
+    val selectedSubject: SubjectCategory = SubjectCategory.AUTO,
+    val cacheExpiryHours: Int = 24,
+    val wolframEnabled: Boolean = false,
+    val geminiEnabled: Boolean = false,
+    val geminiModel: String = "gemini-2.5-flash",
+    val groqEnabled: Boolean = false,
+    val groqModel: String = "llama-3.3-70b-versatile",
+    val openRouterEnabled: Boolean = false,
+    val openRouterModel: String = "meta-llama/llama-3.3-70b-instruct:free",
+    val providerPriorityOrder: String = "WOLFRAM_ALPHA,GEMINI,GROQ,OPENROUTER"
 )

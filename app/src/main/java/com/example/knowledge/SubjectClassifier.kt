@@ -197,6 +197,8 @@ internal object SubjectClassifier {
         fullLower: String = stemLower,
         options: List<QuizOption> = emptyList()
     ): SubjectCategory {
+        val cleanStemLower = OcrTextCleaner.cleanPreservingMeaning(stemLower).lowercase()
+        val cleanFullLower = OcrTextCleaner.cleanPreservingMeaning(fullLower).lowercase()
         val optTexts = options.map { it.text.trim().lowercase() }.toSet()
         if (("a" in optTexts && "an" in optTexts) || ("in" in optTexts && "on" in optTexts && "at" in optTexts)) {
             return SubjectCategory.GRAMMAR
@@ -208,10 +210,10 @@ internal object SubjectClassifier {
         }
 
         for (rule in RULES) {
-            val stemMatches = rule.pattern.findAll(stemLower).count()
+            val stemMatches = rule.pattern.findAll(cleanStemLower).count()
             if (stemMatches > 0) {
                 addScore(rule.subject, rule.weight + (stemMatches - 1) * 8)
-            } else if (rule.pattern.containsMatchIn(fullLower)) {
+            } else if (rule.pattern.containsMatchIn(cleanFullLower)) {
                 addScore(rule.subject, (rule.weight * 0.6f).toInt())
             }
         }
@@ -219,20 +221,20 @@ internal object SubjectClassifier {
         // Context adjustments:
         // "third equation of motion" has "equation" (math) AND "equation of motion" (physics) -> Physics wins!
         if ((scores[SubjectCategory.PHYSICS] ?: 0) >= 35 &&
-            (stemLower.contains("motion") || stemLower.contains("energy") || stemLower.contains("force") || stemLower.contains("speed"))
+            (cleanStemLower.contains("motion") || cleanStemLower.contains("energy") || cleanStemLower.contains("force") || cleanStemLower.contains("speed"))
         ) {
             addScore(SubjectCategory.PHYSICS, 20)
         }
 
         // Pure numeric equations / expressions without conceptual prose get a strong Math boost
-        val hasMathDigitsAndOp = stemLower.any { it.isDigit() } &&
-            Regex("""[+\-*/^=√∛∫×÷]|(?:\b(?:times|plus|minus|divided by|multiplied by)\b)""").containsMatchIn(stemLower)
+        val hasMathDigitsAndOp = cleanStemLower.any { it.isDigit() } &&
+            Regex("""[+\-*/^=√∛∫×÷]|(?:\b(?:times|plus|minus|divided by|multiplied by)\b)""").containsMatchIn(cleanStemLower)
         if (hasMathDigitsAndOp && (scores[SubjectCategory.PHYSICS] ?: 0) == 0 && (scores[SubjectCategory.CHEMISTRY] ?: 0) == 0) {
             addScore(SubjectCategory.MATHEMATICS, 25)
         }
 
         // Literature sentence grammar check ("Identify the noun in: The cat slept on the mat.")
-        if (stemLower.contains("identify the ") && (scores[SubjectCategory.GRAMMAR] ?: 0) > 0) {
+        if (cleanStemLower.contains("identify the ") && (scores[SubjectCategory.GRAMMAR] ?: 0) > 0) {
             addScore(SubjectCategory.GRAMMAR, 25)
         }
 

@@ -8,6 +8,12 @@
     <string name="nav_history">History</string>
     <string name="nav_settings">Settings</string>
 
+    <!-- Top Mode Bar & Overlay Toggle -->
+    <string name="top_mode_offline">Offline • Math Only</string>
+    <string name="top_mode_online_connected">Online • Connected</string>
+    <string name="top_mode_online_no_net">Online • No Internet</string>
+    <string name="overlay_mode_toggle_desc">Toggle Online or Offline mode</string>
+
     <!-- Home -->
     <string name="home_scan_screen">Scan Screen</string>
     <string name="home_enter_problem">Enter Question</string>
@@ -22,8 +28,9 @@
     <string name="scanner_resume">Resume</string>
     <string name="scanner_stop">Stop</string>
     <string name="scanner_scan_now">Scan Now</string>
-    <string name="scanner_manual_hint">e.g. x^2 - 9 = 0, √72, d/dx(x^3), V=12V I=3A find R, capital of France</string>
+    <string name="scanner_manual_hint">e.g. x^2 - 9 = 0, √72, 120 km in 2 hours speed, capital of Australia</string>
     <string name="scanner_solve_button">Solve</string>
+    <string name="scanner_retry_fresh">Retry Fresh</string>
     <string name="scanner_permission_title">Screen Capture &amp; Overlay Permissions</string>
     <string name="scanner_permission_desc">QuizPilot captures your screen only after you approve the Android system prompt. Screenshots are processed locally on-device and discarded immediately—never saved or uploaded.</string>
     <string name="scanner_overlay_grant">Grant Overlay</string>
@@ -38,7 +45,7 @@
     <string name="status_solving">Solving</string>
     <string name="status_result_found">Result found</string>
     <string name="status_no_question">No question detected</string>
-    <string name="status_failed">Recognition failed</string>
+    <string name="status_failed">Solve failed</string>
     <string name="status_paused">Paused</string>
 
     <!-- Results -->
@@ -71,14 +78,17 @@
     <string name="settings_haptics">Haptic Feedback</string>
     <string name="settings_history">History Storage</string>
     <string name="settings_knowledge_title">Solver &amp; Knowledge Mode</string>
-    <string name="settings_offline_toggle">Offline-Only Mode (Disable All Networking)</string>
-    <string name="settings_offline_sub">Solve math and built-in subjects strictly offline without querying Wikipedia/Wikidata.</string>
+    <string name="settings_offline_toggle">Offline Mode (Local Math Only)</string>
+    <string name="settings_offline_sub">Strict offline math &amp; unit calculations only with zero network usage.</string>
     <string name="settings_trig_degrees_toggle">Trigonometry in Degrees (°)</string>
     <string name="settings_trig_degrees_sub">Use degrees for sin/cos/tan unless radians are explicitly specified.</string>
-    <string name="settings_privacy_title">Offline-First Privacy Guarantee</string>
-    <string name="settings_privacy_body">Screenshots stay 100% on-device in memory, processed by bundled ML Kit OCR and immediately released. Math and built-in subjects run completely offline. Only when Offline-Only Mode is turned off does QuizPilot send text-only question queries (never screenshots) to key-free public Wikipedia/Wikidata APIs with source citations.</string>
+    <string name="settings_cache_title">Question Cache &amp; Deduplication</string>
+    <string name="settings_ai_providers_title">Optional Free AI &amp; Wolfram|Alpha</string>
+    <string name="settings_api_guide_title">API &amp; Engine Setup Guide</string>
+    <string name="settings_privacy_title">Keystore &amp; Offline-First Privacy</string>
+    <string name="settings_privacy_body">Screenshots stay 100% on-device and are released immediately. User API keys are encrypted with Android Keystore AES/GCM, masked in UI, and never logged or shared. Offline Mode performs strictly local deterministic Math with zero network calls.</string>
     <string name="settings_about_title">About QuizPilot</string>
-    <string name="settings_about_body">QuizPilot v2.0 • Native Kotlin Symbolic Math &amp; Multi-Subject Quiz Engine • Built for Android 10–16 and 2 GB RAM devices.</string>
+    <string name="settings_about_body">QuizPilot v3.0 • Deterministic Symbolic Math, Verified Multi-Source Public Knowledge &amp; Free-Tier AI Engine • Built for Android 10–16.</string>
 
     <!-- Foreground Service Notification -->
     <string name="fgs_channel_name">QuizPilot Screen Scanner</string>

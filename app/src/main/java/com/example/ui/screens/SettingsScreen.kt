@@ -38,6 +38,11 @@ import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.data.AppSettings
 import com.example.data.ThemeMode
+import com.example.knowledge.AiProviderId
+import com.example.knowledge.ProviderUiState
+import com.example.ui.components.AiProvidersSectionCard
+import com.example.ui.components.ApiSetupGuideCard
+import com.example.ui.components.QuestionCacheCard
 
 @Composable
 fun SettingsScreen(
@@ -46,6 +51,9 @@ fun SettingsScreen(
     hasAccessibilityPermission: Boolean,
     isCaptureActive: Boolean,
     isOverlayVisible: Boolean,
+    providerStates: List<ProviderUiState> = emptyList(),
+    testingProvider: AiProviderId? = null,
+    cachedQuestionCount: Int = 0,
     onThemeModeChange: (ThemeMode) -> Unit,
     onScanIntervalChange: (Int) -> Unit,
     onOverlayEnabledChange: (Boolean) -> Unit,
@@ -55,6 +63,15 @@ fun SettingsScreen(
     onAutoCalculateFromStartChange: (Boolean) -> Unit,
     onOfflineOnlyChange: (Boolean) -> Unit = {},
     onAngleUnitDegreesChange: (Boolean) -> Unit = {},
+    onCacheExpiryChange: (Int) -> Unit = {},
+    onClearCacheClick: () -> Unit = {},
+    onToggleProvider: (AiProviderId, Boolean) -> Unit = { _, _ -> },
+    onSaveProviderKey: (AiProviderId, String) -> Unit = { _, _ -> },
+    onRemoveProviderKey: (AiProviderId) -> Unit = {},
+    onSelectProviderModel: (AiProviderId, String) -> Unit = { _, _ -> },
+    onMoveProviderPriority: (AiProviderId, Boolean) -> Unit = { _, _ -> },
+    onTestProviderConnection: (AiProviderId) -> Unit = {},
+    onRefreshOpenRouterCatalog: () -> Unit = {},
     onRequestAccessibilityPermission: () -> Unit,
     onHapticsChange: (Boolean) -> Unit,
     onSaveHistoryChange: (Boolean) -> Unit,
@@ -81,77 +98,74 @@ fun SettingsScreen(
         }
 
         item(key = "settings_theme") {
-            // Theme Selection
             SettingsCard(
                 title = stringResource(R.string.settings_theme),
                 modifier = Modifier.widthIn(max = 640.dp)
             ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        ThemeMode.entries.forEach { mode ->
-                            val label = when (mode) {
-                                ThemeMode.DARK -> "Dark (Default)"
-                                ThemeMode.LIGHT -> "Light"
-                                ThemeMode.SYSTEM -> "System"
-                            }
-                            FilterChip(
-                                selected = settings.themeMode == mode,
-                                onClick = { onThemeModeChange(mode) },
-                                label = { Text(label) },
-                                modifier = Modifier
-                                    .defaultMinSize(minHeight = 48.dp)
-                                    .testTag("settings_theme_${mode.name.lowercase()}")
-                            )
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    ThemeMode.entries.forEach { mode ->
+                        val label = when (mode) {
+                            ThemeMode.DARK -> "Dark (Default)"
+                            ThemeMode.LIGHT -> "Light"
+                            ThemeMode.SYSTEM -> "System"
                         }
+                        FilterChip(
+                            selected = settings.themeMode == mode,
+                            onClick = { onThemeModeChange(mode) },
+                            label = { Text(label) },
+                            modifier = Modifier
+                                .defaultMinSize(minHeight = 48.dp)
+                                .testTag("settings_theme_${mode.name.lowercase()}")
+                        )
                     }
+                }
             }
         }
 
         item(key = "settings_interval") {
-            // Scan Interval
             SettingsCard(
                 title = stringResource(R.string.settings_interval),
                 modifier = Modifier.widthIn(max = 640.dp)
             ) {
-                    Text(
-                        text = "Longer intervals save CPU and battery on 2 GB RAM devices.",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        listOf(2, 5, 10, 15, 30).forEach { sec ->
-                            val label = if (sec == 5) "5s (Default)" else "${sec}s"
-                            FilterChip(
-                                selected = settings.scanIntervalSeconds == sec,
-                                onClick = { onScanIntervalChange(sec) },
-                                label = { Text(label) },
-                                modifier = Modifier
-                                    .defaultMinSize(minHeight = 48.dp)
-                                    .testTag("settings_interval_${sec}s")
-                            )
-                        }
+                Text(
+                    text = "Longer intervals save CPU and battery on 2 GB RAM devices.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    listOf(2, 5, 10, 15, 30).forEach { sec ->
+                        val label = if (sec == 5) "5s (Default)" else "${sec}s"
+                        FilterChip(
+                            selected = settings.scanIntervalSeconds == sec,
+                            onClick = { onScanIntervalChange(sec) },
+                            label = { Text(label) },
+                            modifier = Modifier
+                                .defaultMinSize(minHeight = 48.dp)
+                                .testTag("settings_interval_${sec}s")
+                        )
                     }
+                }
             }
         }
 
         item(key = "settings_overlay") {
-            // Floating Overlay Controls
             SettingsCard(
                 title = stringResource(R.string.settings_overlay),
                 modifier = Modifier.widthIn(max = 640.dp)
             ) {
                 SettingsSwitchRow(
                     title = "Enable Floating Overlay",
-                    subtitle = "Show compact draggable bar with answer pill while scanning.",
+                    subtitle = "Show compact draggable bar with Online/Offline toggle and answer pill.",
                     checked = settings.overlayEnabled,
                     onCheckedChange = onOverlayEnabledChange,
                     testTag = "settings_overlay_switch"
@@ -257,8 +271,36 @@ fun SettingsScreen(
             }
         }
 
+        item(key = "settings_cache") {
+            QuestionCacheCard(
+                cachedCount = cachedQuestionCount,
+                cacheExpiryHours = settings.cacheExpiryHours,
+                onExpiryChange = onCacheExpiryChange,
+                onClearCache = onClearCacheClick,
+                modifier = Modifier.widthIn(max = 640.dp)
+            )
+        }
+
+        item(key = "settings_ai_providers") {
+            AiProvidersSectionCard(
+                providerStates = providerStates,
+                testingProvider = testingProvider,
+                onToggleProvider = onToggleProvider,
+                onSaveKey = onSaveProviderKey,
+                onRemoveKey = onRemoveProviderKey,
+                onSelectModel = onSelectProviderModel,
+                onMovePriority = onMoveProviderPriority,
+                onTestConnection = onTestProviderConnection,
+                onRefreshOpenRouterCatalog = onRefreshOpenRouterCatalog,
+                modifier = Modifier.widthIn(max = 640.dp)
+            )
+        }
+
+        item(key = "settings_api_guide") {
+            ApiSetupGuideCard(modifier = Modifier.widthIn(max = 640.dp))
+        }
+
         item(key = "settings_prefs") {
-            // Haptic Feedback & History Settings
             SettingsCard(
                 title = "Preferences & History",
                 modifier = Modifier.widthIn(max = 640.dp)
@@ -293,7 +335,6 @@ fun SettingsScreen(
         }
 
         item(key = "settings_privacy") {
-            // Privacy Information
             SettingsCard(
                 title = stringResource(R.string.settings_privacy_title),
                 modifier = Modifier.widthIn(max = 640.dp)
@@ -318,7 +359,6 @@ fun SettingsScreen(
         }
 
         item(key = "settings_about") {
-            // About Section
             SettingsCard(
                 title = stringResource(R.string.settings_about_title),
                 modifier = Modifier.widthIn(max = 640.dp)

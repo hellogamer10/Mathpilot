@@ -1,5 +1,6 @@
 package com.example.scanner
 
+import com.example.knowledge.QuestionCandidate
 import com.example.math.MathSolveResult
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -23,7 +24,11 @@ data class ScannerUiSnapshot(
     val isCaptureActive: Boolean = false,
     val isPaused: Boolean = false,
     val isOverlayVisible: Boolean = false,
+    val offlineOnlyMode: Boolean = false,
+    val isInternetConnected: Boolean = true,
     val latestResult: MathSolveResult.Success? = null,
+    val lastFailure: MathSolveResult.Failure? = null,
+    val ambiguousCandidates: List<QuestionCandidate> = emptyList(),
     val detectedHighlights: List<String> = emptyList(),
     val statusDetail: String? = null,
     val lastSelectedAnswer: String? = null,
@@ -46,6 +51,15 @@ class ScannerSessionRepository {
             it.copy(
                 status = status,
                 statusDetail = detail
+            )
+        }
+    }
+
+    fun setModeAndConnectivity(offlineOnly: Boolean, connected: Boolean) {
+        _snapshot.update {
+            it.copy(
+                offlineOnlyMode = offlineOnly,
+                isInternetConnected = connected
             )
         }
     }
@@ -78,8 +92,23 @@ class ScannerSessionRepository {
             it.copy(
                 status = ScannerStatus.RESULT_FOUND,
                 latestResult = result,
+                lastFailure = null,
+                ambiguousCandidates = emptyList(),
                 detectedHighlights = highlights.take(4),
                 statusDetail = statusDetail,
+                lastScanAtMillis = System.currentTimeMillis()
+            )
+        }
+    }
+
+    fun publishAmbiguousCandidates(candidates: List<QuestionCandidate>) {
+        _snapshot.update {
+            it.copy(
+                status = ScannerStatus.RESULT_FOUND,
+                ambiguousCandidates = candidates.take(3),
+                lastFailure = null,
+                detectedHighlights = candidates.map { c -> c.normalizedStem.take(48) },
+                statusDetail = "Multiple questions detected on screen. Select which question to solve.",
                 lastScanAtMillis = System.currentTimeMillis()
             )
         }
@@ -90,6 +119,8 @@ class ScannerSessionRepository {
             it.copy(
                 status = ScannerStatus.SCANNING,
                 latestResult = null,
+                lastFailure = null,
+                ambiguousCandidates = emptyList(),
                 detectedHighlights = emptyList(),
                 lastSelectedAnswer = selectedAnswer,
                 statusDetail = "Selected \"$selectedAnswer\" — calculating next from start...",
@@ -111,8 +142,21 @@ class ScannerSessionRepository {
         _snapshot.update {
             it.copy(
                 status = ScannerStatus.NO_QUESTION_DETECTED,
+                ambiguousCandidates = emptyList(),
                 detectedHighlights = emptyList(),
-                statusDetail = "No math expression detected on screen.",
+                statusDetail = "No clear math or quiz question detected on screen.",
+                lastScanAtMillis = System.currentTimeMillis()
+            )
+        }
+    }
+
+    fun publishTypedFailure(failure: MathSolveResult.Failure) {
+        _snapshot.update {
+            it.copy(
+                status = ScannerStatus.RECOGNITION_FAILED,
+                lastFailure = failure,
+                ambiguousCandidates = emptyList(),
+                statusDetail = failure.reason,
                 lastScanAtMillis = System.currentTimeMillis()
             )
         }
@@ -133,6 +177,8 @@ class ScannerSessionRepository {
             it.copy(
                 status = ScannerStatus.RESULT_FOUND,
                 latestResult = result,
+                lastFailure = null,
+                ambiguousCandidates = emptyList(),
                 statusDetail = null,
                 lastScanAtMillis = System.currentTimeMillis()
             )

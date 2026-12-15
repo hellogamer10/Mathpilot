@@ -58,6 +58,13 @@ object AnswerOptionFinder {
             return null
         }
 
+        // Revalidate aspect ratio to reject stale frames after orientation/screen rotation
+        val bitmapAspect = bitmapWidth.toFloat() / bitmapHeight.toFloat()
+        val screenAspect = screenWidth.toFloat() / screenHeight.toFloat()
+        if (abs(bitmapAspect - screenAspect) > 0.18f) {
+            return null
+        }
+
         val target = buildTargetSpec(solution) ?: return null
         val scaleX = screenWidth.toFloat() / bitmapWidth.toFloat()
         val scaleY = screenHeight.toFloat() / bitmapHeight.toFloat()
@@ -69,12 +76,21 @@ object AnswerOptionFinder {
             if (box.width() <= 2 || box.height() <= 2) continue
             if (isOverlappingQuestion(box, questionBox)) continue
 
-            val screenX = box.centerX() * scaleX
-            val screenY = box.centerY() * scaleY
-            if (overlayScreenRect != null &&
-                overlayScreenRect.contains(screenX.toInt(), screenY.toInt())
-            ) {
+            val screenX = (box.centerX() * scaleX).coerceIn(0f, screenWidth.toFloat())
+            val screenY = (box.centerY() * scaleY).coerceIn(0f, screenHeight.toFloat())
+            if (screenX < 4f || screenX > screenWidth - 4f || screenY < 4f || screenY > screenHeight - 4f) {
                 continue
+            }
+            if (overlayScreenRect != null) {
+                val expandedOverlay = Rect(
+                    overlayScreenRect.left - 10,
+                    overlayScreenRect.top - 10,
+                    overlayScreenRect.right + 10,
+                    overlayScreenRect.bottom + 10
+                )
+                if (expandedOverlay.contains(screenX.toInt(), screenY.toInt())) {
+                    continue
+                }
             }
 
             if (!matchesTarget(token.text, target)) continue

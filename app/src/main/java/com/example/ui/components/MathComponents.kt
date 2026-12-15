@@ -250,15 +250,50 @@ fun MathResultCard(
                             modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
                         )
                     }
-                    if (result.isOnlineResult) {
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        color = if (result.verificationStatus == com.example.knowledge.VerificationStatus.DISAGREEMENT_UNCERTAIN) {
+                            MaterialTheme.colorScheme.errorContainer
+                        } else {
+                            MaterialTheme.colorScheme.tertiaryContainer
+                        },
+                        modifier = Modifier.testTag("result_verification_chip")
+                    ) {
+                        Text(
+                            text = result.verificationStatus.badgeLabel,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (result.verificationStatus == com.example.knowledge.VerificationStatus.DISAGREEMENT_UNCERTAIN) {
+                                MaterialTheme.colorScheme.onErrorContainer
+                            } else {
+                                MaterialTheme.colorScheme.onTertiaryContainer
+                            },
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                        )
+                    }
+                    result.providerUsed?.takeIf { it.isNotBlank() }?.let { provider ->
                         Surface(
                             shape = RoundedCornerShape(8.dp),
-                            color = MaterialTheme.colorScheme.tertiaryContainer
+                            color = MaterialTheme.colorScheme.surfaceVariant,
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
                         ) {
                             Text(
-                                text = "Wikipedia Cited",
+                                text = provider,
                                 style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onTertiaryContainer,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                            )
+                        }
+                    }
+                    if (result.fromCache) {
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.7f),
+                            modifier = Modifier.testTag("result_cached_chip")
+                        ) {
+                            Text(
+                                text = "Cached",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onPrimaryContainer,
                                 modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
                             )
                         }

@@ -6,6 +6,7 @@ import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import com.example.knowledge.AiProviderId
 import com.example.math.SubjectCategory
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
@@ -26,6 +27,16 @@ class SettingsRepository(private val context: Context) {
         val OFFLINE_ONLY_MODE = booleanPreferencesKey("offline_only_mode")
         val ANGLE_UNIT_DEGREES = booleanPreferencesKey("angle_unit_degrees")
         val SELECTED_SUBJECT = stringPreferencesKey("selected_subject")
+
+        val CACHE_EXPIRY_HOURS = intPreferencesKey("cache_expiry_hours")
+        val WOLFRAM_ENABLED = booleanPreferencesKey("wolfram_enabled")
+        val GEMINI_ENABLED = booleanPreferencesKey("gemini_enabled")
+        val GEMINI_MODEL = stringPreferencesKey("gemini_model")
+        val GROQ_ENABLED = booleanPreferencesKey("groq_enabled")
+        val GROQ_MODEL = stringPreferencesKey("groq_model")
+        val OPENROUTER_ENABLED = booleanPreferencesKey("openrouter_enabled")
+        val OPENROUTER_MODEL = stringPreferencesKey("openrouter_model")
+        val PROVIDER_PRIORITY_ORDER = stringPreferencesKey("provider_priority_order")
     }
 
     val settingsFlow: Flow<AppSettings> = context.quizPilotDataStore.data.map { prefs ->
@@ -43,7 +54,16 @@ class SettingsRepository(private val context: Context) {
             autoCalculateFromStart = prefs[Keys.AUTO_CALC_FROM_START] ?: true,
             offlineOnlyMode = prefs[Keys.OFFLINE_ONLY_MODE] ?: false,
             angleUnitDegrees = prefs[Keys.ANGLE_UNIT_DEGREES] ?: true,
-            selectedSubject = subject
+            selectedSubject = subject,
+            cacheExpiryHours = (prefs[Keys.CACHE_EXPIRY_HOURS] ?: 24).coerceIn(1, 168),
+            wolframEnabled = prefs[Keys.WOLFRAM_ENABLED] ?: false,
+            geminiEnabled = prefs[Keys.GEMINI_ENABLED] ?: false,
+            geminiModel = prefs[Keys.GEMINI_MODEL] ?: "gemini-2.5-flash",
+            groqEnabled = prefs[Keys.GROQ_ENABLED] ?: false,
+            groqModel = prefs[Keys.GROQ_MODEL] ?: "llama-3.3-70b-versatile",
+            openRouterEnabled = prefs[Keys.OPENROUTER_ENABLED] ?: false,
+            openRouterModel = prefs[Keys.OPENROUTER_MODEL] ?: "meta-llama/llama-3.3-70b-instruct:free",
+            providerPriorityOrder = prefs[Keys.PROVIDER_PRIORITY_ORDER] ?: "WOLFRAM_ALPHA,GEMINI,GROQ,OPENROUTER"
         )
     }
 
@@ -85,5 +105,37 @@ class SettingsRepository(private val context: Context) {
 
     suspend fun setSelectedSubject(subject: SubjectCategory) {
         context.quizPilotDataStore.edit { it[Keys.SELECTED_SUBJECT] = subject.name }
+    }
+
+    suspend fun setCacheExpiryHours(hours: Int) {
+        context.quizPilotDataStore.edit { it[Keys.CACHE_EXPIRY_HOURS] = hours.coerceIn(1, 168) }
+    }
+
+    suspend fun setProviderEnabled(provider: AiProviderId, enabled: Boolean) {
+        context.quizPilotDataStore.edit { prefs ->
+            when (provider) {
+                AiProviderId.WOLFRAM_ALPHA -> prefs[Keys.WOLFRAM_ENABLED] = enabled
+                AiProviderId.GEMINI -> prefs[Keys.GEMINI_ENABLED] = enabled
+                AiProviderId.GROQ -> prefs[Keys.GROQ_ENABLED] = enabled
+                AiProviderId.OPENROUTER -> prefs[Keys.OPENROUTER_ENABLED] = enabled
+            }
+        }
+    }
+
+    suspend fun setProviderModel(provider: AiProviderId, modelId: String) {
+        val clean = modelId.trim()
+        if (clean.isEmpty()) return
+        context.quizPilotDataStore.edit { prefs ->
+            when (provider) {
+                AiProviderId.GEMINI -> prefs[Keys.GEMINI_MODEL] = clean
+                AiProviderId.GROQ -> prefs[Keys.GROQ_MODEL] = clean
+                AiProviderId.OPENROUTER -> prefs[Keys.OPENROUTER_MODEL] = clean
+                AiProviderId.WOLFRAM_ALPHA -> Unit
+            }
+        }
+    }
+
+    suspend fun setProviderPriorityOrder(csv: String) {
+        context.quizPilotDataStore.edit { it[Keys.PROVIDER_PRIORITY_ORDER] = csv }
     }
 }

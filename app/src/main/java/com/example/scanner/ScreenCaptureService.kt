@@ -27,13 +27,17 @@ import com.example.MainActivity
 import com.example.MathPilotApp
 import com.example.R
 import com.example.data.AppSettings
+import com.example.knowledge.NetworkConnectivityMonitor
 import com.example.knowledge.QuizSolverCoordinator
 import com.example.math.ProblemSource
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.isActive
@@ -42,9 +46,9 @@ import kotlinx.coroutines.withContext
 
 /**
  * Foreground service managing user-consented [MediaProjection] screen capture,
- * configurable interval OCR scanning, automatic answer option matching/selection
- * via [MathPilotAccessibilityService], immediate calculate-from-start restarts,
- * and the compact floating overlay.
+ * configurable interval OCR scanning, MainQuestionDetector + fingerprint deduplication,
+ * synchronized Online/Offline toggle cancellation, automatic answer selection
+ * via [MathPilotAccessibilityService], and the compact floating overlay.
  */
 class ScreenCaptureService : Service() {
 
@@ -60,6 +64,7 @@ class ScreenCaptureService : Service() {
     private var imageReader: ImageReader? = null
 
     private var scanLoopJob: Job? = null
+    private var activeSolveJob: Job? = null
     private var settingsJob: Job? = null
     private var snapshotJob: Job? = null
 
@@ -102,15 +107,28 @@ class ScreenCaptureService : Service() {
 
         overlayController = FloatingOverlayController(
             context = this,
-            onScanNow = { triggerSingleScan(forceScan = true) },
+            onScanNow = { triggerSingleScan(forceScan = true, forceFresh = true) },
             onTogglePause = { togglePause() },
+            onToggleOnlineOffline = { toggleOnlineOfflineMode() },
             onCloseOverlay = { stopAllAndFinish() }
         )
 
         settingsJob = serviceScope.launch {
             app.settingsRepository.settingsFlow.collectLatest { settings ->
                 val intervalChanged = currentSettings.scanIntervalSeconds != settings.scanIntervalSeconds
+                val modeChanged = currentSettings.offlineOnlyMode != settings.offlineOnlyMode
                 currentSettings = settings
+                app.aiProviderManager.refreshStates(settings)
+
+                val connected = NetworkConnectivityMonitor.isConnected(this@ScreenCaptureService)
+                app.scannerSessionRepository.setModeAndConnectivity(settings.offlineOnlyMode, connected)
+
+                if (modeChanged) {
+                    activeSolveJob?.cancel()
+                    activeSolveJob = null
+                    frameProcessor.resetDeduplication()
+                }
+
                 overlayController?.setHapticsEnabled(settings.hapticFeedbackEnabled)
                 if (settings.overlayEnabled && mediaProjection != null) {
                     val shown = overlayController?.show() == true
@@ -150,10 +168,11 @@ class ScreenCaptureService : Service() {
                     stopSelf()
                 }
             }
-            ACTION_SCAN_NOW -> triggerSingleScan(forceScan = true)
+            ACTION_SCAN_NOW -> triggerSingleScan(forceScan = true, forceFresh = true)
             ACTION_PAUSE -> setPaused(true)
             ACTION_RESUME -> setPaused(false)
             ACTION_TOGGLE_PAUSE -> togglePause()
+            ACTION_TOGGLE_OFFLINE_ONLINE -> toggleOnlineOfflineMode()
             ACTION_SHOW_OVERLAY -> {
                 val shown = overlayController?.show() == true
                 app.scannerSessionRepository.setOverlayVisible(shown)
@@ -177,6 +196,18 @@ class ScreenCaptureService : Service() {
                 captureDensityDpi = metrics.densityDpi
                 resizeCaptureSurface(metrics.rawWidth, metrics.rawHeight)
             }
+        }
+    }
+
+    private fun toggleOnlineOfflineMode() {
+        val nextOffline = !currentSettings.offlineOnlyMode
+        activeSolveJob?.cancel()
+        activeSolveJob = null
+        frameProcessor.resetDeduplication()
+        val connected = NetworkConnectivityMonitor.isConnected(this)
+        app.scannerSessionRepository.setModeAndConnectivity(nextOffline, connected)
+        serviceScope.launch {
+            app.settingsRepository.setOfflineOnlyMode(nextOffline)
         }
     }
 
@@ -305,7 +336,7 @@ class ScreenCaptureService : Service() {
             delay(initialDelayMs)
             var nextForce = forceFirst
             while (isActive && !isPaused && mediaProjection != null) {
-                val restartImmediatelyFromStart = performScanCycle(forceScan = nextForce)
+                val restartImmediatelyFromStart = performScanCycle(forceScan = nextForce, forceFresh = false)
                 nextForce = restartImmediatelyFromStart
                 val waitMs = if (restartImmediatelyFromStart) {
                     550L
@@ -317,7 +348,7 @@ class ScreenCaptureService : Service() {
         }
     }
 
-    private fun triggerSingleScan(forceScan: Boolean) {
+    private fun triggerSingleScan(forceScan: Boolean, forceFresh: Boolean) {
         if (mediaProjection == null) {
             app.scannerSessionRepository.updateStatus(
                 ScannerStatus.READY,
@@ -327,22 +358,21 @@ class ScreenCaptureService : Service() {
         }
         serviceScope.launch {
             frameProcessor.resetDeduplication()
-            val restartFromStart = performScanCycle(forceScan = forceScan)
+            val restartFromStart = performScanCycle(forceScan = forceScan, forceFresh = forceFresh)
             if (restartFromStart && !isPaused) {
                 restartPeriodicLoop(initialDelayMs = 550L, forceFirst = true)
             }
         }
     }
 
-    /**
-     * Executes one OCR + Question/Math solve + optional Auto-Select cycle.
-     * @return true if an answer was selected (or transitioning) and scanning should
-     * immediately restart from the beginning for the next problem.
-     */
-    private suspend fun performScanCycle(forceScan: Boolean): Boolean {
+    private suspend fun performScanCycle(forceScan: Boolean, forceFresh: Boolean): Boolean {
         val reader = imageReader ?: return false
         if (isPaused && !forceScan) return false
         if (isScanInProgress) return false
+
+        // Keep live connectivity status synced
+        val connected = NetworkConnectivityMonitor.isConnected(this)
+        app.scannerSessionRepository.setModeAndConnectivity(currentSettings.offlineOnlyMode, connected)
 
         // Do not scan QuizPilot's own UI while the user is looking at QuizPilot
         if (app.scannerSessionRepository.isAppInForeground && !forceScan) {
@@ -384,120 +414,153 @@ class ScreenCaptureService : Service() {
             }
 
             app.scannerSessionRepository.updateStatus(ScannerStatus.SOLVING)
-            val solveDispatcher = if (currentSettings.offlineOnlyMode) Dispatchers.Default else Dispatchers.IO
-            val candidates = withContext(solveDispatcher) {
-                QuizSolverCoordinator.solveFromOcrLines(
-                    lines = ocrOutput.lines,
-                    frameWidth = ocrOutput.bitmapWidth,
-                    frameHeight = ocrOutput.bitmapHeight,
-                    lineConfidences = ocrOutput.lineConfidences,
-                    selectedSubjectOverride = currentSettings.selectedSubject,
-                    offlineOnlyMode = currentSettings.offlineOnlyMode,
-                    angleUnitDegrees = currentSettings.angleUnitDegrees
-                )
+            val settingsSnapshot = currentSettings
+            val solveDispatcher = if (settingsSnapshot.offlineOnlyMode) Dispatchers.Default else Dispatchers.IO
+
+            val outcome = coroutineScope {
+                val deferred = async(solveDispatcher) {
+                    QuizSolverCoordinator.solveFromOcrLines(
+                        lines = ocrOutput.lines,
+                        frameWidth = ocrOutput.bitmapWidth,
+                        frameHeight = ocrOutput.bitmapHeight,
+                        lineConfidences = ocrOutput.lineConfidences,
+                        selectedSubjectOverride = settingsSnapshot.selectedSubject,
+                        offlineOnlyMode = settingsSnapshot.offlineOnlyMode,
+                        angleUnitDegrees = settingsSnapshot.angleUnitDegrees,
+                        context = this@ScreenCaptureService,
+                        settings = settingsSnapshot,
+                        historyRepository = app.historyRepository,
+                        aiProviderManager = app.aiProviderManager,
+                        forceFresh = forceFresh
+                    )
+                }
+                activeSolveJob = deferred
+                try {
+                    deferred.await()
+                } finally {
+                    if (activeSolveJob === deferred) activeSolveJob = null
+                }
             }
 
-            val best = candidates.firstOrNull()
-            if (best != null) {
-                val highlights = candidates.map { it.solution.interpretedExpression }
-                val a11yConnected = AccessibilityServiceState.isConnected.value
-                val hintIfNoA11y = if (currentSettings.autoSelectAnswerEnabled && !a11yConnected) {
-                    "Enable \"QuizPilot Auto-Select\" in Accessibility settings to tap answers automatically."
-                } else {
-                    null
-                }
-                app.scannerSessionRepository.publishSolution(best.solution, highlights, hintIfNoA11y)
+            // Discard if mode switched while waiting
+            if (settingsSnapshot.offlineOnlyMode != currentSettings.offlineOnlyMode) {
+                return false
+            }
 
-                val solutionKey = "${best.solution.interpretedExpression}=${best.solution.answer}"
-                if (currentSettings.saveHistoryEnabled && solutionKey != lastSavedSolutionKey) {
-                    lastSavedSolutionKey = solutionKey
-                    app.historyRepository.saveSolution(best.solution)
-                }
+            when (outcome) {
+                is QuizSolverCoordinator.OcrSolveOutcome.Solved -> {
+                    val best = outcome.candidates.firstOrNull() ?: return false
+                    val highlights = outcome.candidates.map { it.solution.interpretedExpression }
+                    val a11yConnected = AccessibilityServiceState.isConnected.value
+                    val hintIfNoA11y = if (currentSettings.autoSelectAnswerEnabled && !a11yConnected) {
+                        "Enable \"QuizPilot Auto-Select\" in Accessibility settings to tap answers automatically."
+                    } else {
+                        null
+                    }
+                    app.scannerSessionRepository.publishSolution(best.solution, highlights, hintIfNoA11y)
 
-                if (currentSettings.autoSelectAnswerEnabled && a11yConnected) {
-                    val overlayScreenRect = overlayController?.getOverlayBoundsOnScreen()
-                    val match = withContext(Dispatchers.Default) {
-                        AnswerOptionFinder.findBestAnswerOption(
-                            solution = best.solution,
-                            questionBox = best.boundingBox,
-                            tokens = ocrOutput.answerTokens,
-                            bitmapWidth = ocrOutput.bitmapWidth,
-                            bitmapHeight = ocrOutput.bitmapHeight,
-                            screenWidth = displayWidth,
-                            screenHeight = displayHeight,
-                            overlayScreenRect = overlayScreenRect
-                        )
+                    val solutionKey = "${best.solution.fingerprint ?: best.solution.interpretedExpression}=${best.solution.answer}"
+                    if (currentSettings.saveHistoryEnabled && !best.solution.fromCache && solutionKey != lastSavedSolutionKey) {
+                        lastSavedSolutionKey = solutionKey
+                        app.historyRepository.saveSolution(best.solution)
                     }
 
-                    var selectedLabel: String? = null
-                    var inCooldown = false
+                    if (currentSettings.autoSelectAnswerEnabled && a11yConnected) {
+                        val overlayScreenRect = overlayController?.getOverlayBoundsOnScreen()
+                        val metricsNow = computeDisplayMetrics()
+                        val match = withContext(Dispatchers.Default) {
+                            AnswerOptionFinder.findBestAnswerOption(
+                                solution = best.solution,
+                                questionBox = best.boundingBox,
+                                tokens = ocrOutput.answerTokens,
+                                bitmapWidth = ocrOutput.bitmapWidth,
+                                bitmapHeight = ocrOutput.bitmapHeight,
+                                screenWidth = metricsNow.rawWidth,
+                                screenHeight = metricsNow.rawHeight,
+                                overlayScreenRect = overlayScreenRect
+                            )
+                        }
 
-                    if (match != null) {
-                        val sig = "${best.solution.interpretedExpression}=>${match.screenX.toInt() / 24},${match.screenY.toInt() / 24}"
-                        val now = System.currentTimeMillis()
-                        inCooldown = sig == lastTapSignature && (now - lastTapAtMillis) < 1600L
+                        var selectedLabel: String? = null
+                        var inCooldown = false
 
-                        if (!inCooldown) {
-                            val tapped = AccessibilityServiceState.tapAt(match.screenX, match.screenY)
-                            if (tapped) {
-                                lastTapSignature = sig
-                                lastTapAtMillis = System.currentTimeMillis()
-                                cooldownRetryCount = 0
-                                selectedLabel = match.matchedText
+                        if (match != null) {
+                            val sig = "${best.solution.interpretedExpression}=>${match.screenX.toInt() / 24},${match.screenY.toInt() / 24}"
+                            val now = System.currentTimeMillis()
+                            inCooldown = sig == lastTapSignature && (now - lastTapAtMillis) < 1600L
+
+                            if (!inCooldown) {
+                                val tapped = AccessibilityServiceState.tapAt(match.screenX, match.screenY)
+                                if (tapped) {
+                                    lastTapSignature = sig
+                                    lastTapAtMillis = System.currentTimeMillis()
+                                    cooldownRetryCount = 0
+                                    selectedLabel = match.matchedText
+                                }
                             }
                         }
-                    }
 
-                    // Fallback: inspect Accessibility node tree directly if OCR tap didn't match/complete
-                    if (selectedLabel == null && !inCooldown) {
-                        val questionScreenRect = best.boundingBox?.let { qBox ->
-                            if (ocrOutput.bitmapWidth > 0 && ocrOutput.bitmapHeight > 0) {
-                                val sx = displayWidth.toFloat() / ocrOutput.bitmapWidth.toFloat()
-                                val sy = displayHeight.toFloat() / ocrOutput.bitmapHeight.toFloat()
-                                Rect(
-                                    (qBox.left * sx).toInt(),
-                                    (qBox.top * sy).toInt(),
-                                    (qBox.right * sx).toInt(),
-                                    (qBox.bottom * sy).toInt()
-                                )
-                            } else null
+                        if (selectedLabel == null && !inCooldown) {
+                            val questionScreenRect = best.boundingBox?.let { qBox ->
+                                if (ocrOutput.bitmapWidth > 0 && ocrOutput.bitmapHeight > 0) {
+                                    val sx = metricsNow.rawWidth.toFloat() / ocrOutput.bitmapWidth.toFloat()
+                                    val sy = metricsNow.rawHeight.toFloat() / ocrOutput.bitmapHeight.toFloat()
+                                    Rect(
+                                        (qBox.left * sx).toInt(),
+                                        (qBox.top * sy).toInt(),
+                                        (qBox.right * sx).toInt(),
+                                        (qBox.bottom * sy).toInt()
+                                    )
+                                } else null
+                            }
+                            val nodeLabel = AccessibilityServiceState.findAndClickAnswerNode(
+                                solution = best.solution,
+                                questionScreenRect = questionScreenRect,
+                                overlayScreenRect = overlayScreenRect
+                            )
+                            if (nodeLabel != null) {
+                                lastTapSignature = "${best.solution.interpretedExpression}=>node:$nodeLabel"
+                                lastTapAtMillis = System.currentTimeMillis()
+                                cooldownRetryCount = 0
+                                selectedLabel = nodeLabel
+                            }
                         }
-                        val nodeLabel = AccessibilityServiceState.findAndClickAnswerNode(
-                            solution = best.solution,
-                            questionScreenRect = questionScreenRect,
-                            overlayScreenRect = overlayScreenRect
-                        )
-                        if (nodeLabel != null) {
-                            lastTapSignature = "${best.solution.interpretedExpression}=>node:$nodeLabel"
-                            lastTapAtMillis = System.currentTimeMillis()
-                            cooldownRetryCount = 0
-                            selectedLabel = nodeLabel
-                        }
-                    }
 
-                    if (selectedLabel != null) {
-                        if (currentSettings.autoCalculateFromStart) {
-                            lastSavedSolutionKey = null
+                        if (selectedLabel != null) {
+                            if (currentSettings.autoCalculateFromStart) {
+                                lastSavedSolutionKey = null
+                                frameProcessor.resetDeduplication()
+                                app.scannerSessionRepository.resetForNextCalculation(selectedLabel)
+                                return true
+                            } else {
+                                app.scannerSessionRepository.publishSelectedOnly(selectedLabel)
+                            }
+                        } else if (inCooldown && currentSettings.autoCalculateFromStart && cooldownRetryCount < 2) {
+                            cooldownRetryCount++
                             frameProcessor.resetDeduplication()
-                            app.scannerSessionRepository.resetForNextCalculation(selectedLabel)
                             return true
-                        } else {
-                            app.scannerSessionRepository.publishSelectedOnly(selectedLabel)
                         }
-                    } else if (inCooldown && currentSettings.autoCalculateFromStart && cooldownRetryCount < 2) {
-                        cooldownRetryCount++
-                        frameProcessor.resetDeduplication()
-                        return true
                     }
                 }
-            } else {
-                cooldownRetryCount = 0
-                app.scannerSessionRepository.publishNoQuestionFound()
+                is QuizSolverCoordinator.OcrSolveOutcome.Ambiguous -> {
+                    cooldownRetryCount = 0
+                    app.scannerSessionRepository.publishAmbiguousCandidates(outcome.candidates)
+                }
+                is QuizSolverCoordinator.OcrSolveOutcome.Failed -> {
+                    cooldownRetryCount = 0
+                    app.scannerSessionRepository.publishTypedFailure(outcome.failure)
+                }
+                QuizSolverCoordinator.OcrSolveOutcome.NoQuestion -> {
+                    cooldownRetryCount = 0
+                    app.scannerSessionRepository.publishNoQuestionFound()
+                }
             }
+            return false
+        } catch (_: CancellationException) {
             return false
         } catch (e: Exception) {
             app.scannerSessionRepository.publishFailure(
-                e.message ?: "Unable to process screen frame."
+                app.secureKeyStore.redactSecrets(e.message ?: "Unable to process screen frame.")
             )
             return false
         } finally {
@@ -516,6 +579,8 @@ class ScreenCaptureService : Service() {
         if (paused) {
             scanLoopJob?.cancel()
             scanLoopJob = null
+            activeSolveJob?.cancel()
+            activeSolveJob = null
             frameProcessor.release()
             app.scannerSessionRepository.setCaptureActive(active = true, paused = true)
         } else {
@@ -529,6 +594,8 @@ class ScreenCaptureService : Service() {
     private fun stopAllAndFinish() {
         scanLoopJob?.cancel()
         scanLoopJob = null
+        activeSolveJob?.cancel()
+        activeSolveJob = null
         overlayController?.hide()
         app.scannerSessionRepository.setOverlayVisible(false)
         releaseCaptureResources()
@@ -622,6 +689,7 @@ class ScreenCaptureService : Service() {
 
     override fun onDestroy() {
         scanLoopJob?.cancel()
+        activeSolveJob?.cancel()
         settingsJob?.cancel()
         snapshotJob?.cancel()
         overlayController?.hide()
@@ -642,6 +710,7 @@ class ScreenCaptureService : Service() {
         const val ACTION_PAUSE = "com.example.scanner.ACTION_PAUSE"
         const val ACTION_RESUME = "com.example.scanner.ACTION_RESUME"
         const val ACTION_TOGGLE_PAUSE = "com.example.scanner.ACTION_TOGGLE_PAUSE"
+        const val ACTION_TOGGLE_OFFLINE_ONLINE = "com.example.scanner.ACTION_TOGGLE_OFFLINE_ONLINE"
         const val ACTION_SHOW_OVERLAY = "com.example.scanner.ACTION_SHOW_OVERLAY"
         const val ACTION_HIDE_OVERLAY = "com.example.scanner.ACTION_HIDE_OVERLAY"
         const val ACTION_STOP = "com.example.scanner.ACTION_STOP"

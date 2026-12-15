@@ -1,5 +1,9 @@
 package com.example.math
 
+import com.example.knowledge.QuestionCandidate
+import com.example.knowledge.QuizErrorType
+import com.example.knowledge.VerificationStatus
+
 /**
  * Source of a solved question or expression.
  */
@@ -80,7 +84,11 @@ sealed interface MathSolveResult {
         val sources: List<SourceReference> = emptyList(),
         val isUncertain: Boolean = false,
         val verificationNote: String? = null,
-        val isOnlineResult: Boolean = false
+        val isOnlineResult: Boolean = false,
+        val verificationStatus: VerificationStatus = VerificationStatus.LOCAL_DETERMINISTIC,
+        val fingerprint: String? = null,
+        val fromCache: Boolean = false,
+        val providerUsed: String? = null
     ) : MathSolveResult
 
     data class Failure(
@@ -89,6 +97,9 @@ sealed interface MathSolveResult {
         val reason: String,
         val subject: SubjectCategory = SubjectCategory.MATHEMATICS,
         val questionType: QuestionType = QuestionType.NUMERICAL,
-        val needsManualReview: Boolean = false
+        val needsManualReview: Boolean = false,
+        val errorType: QuizErrorType? = null,
+        val candidates: List<QuestionCandidate> = emptyList(),
+        val fingerprint: String? = null
     ) : MathSolveResult
 }

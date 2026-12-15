@@ -39,12 +39,26 @@ import com.example.scanner.OcrBoxedText
 import com.example.scanner.ScannerSessionRepository
 import com.example.scanner.ScannerStatus
 
+import com.example.knowledge.NetworkConnectivityMonitor
+import org.junit.After
+import org.junit.Before
+
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [36]) // Keep pinned to 36; Robolectric 4.16.1 does not support API 37
 class ExampleRobolectricTest {
 
     @get:Rule
     val composeTestRule = createAndroidComposeRule<MainActivity>()
+
+    @Before
+    fun setUpNetworkOverride() {
+        NetworkConnectivityMonitor.testOverrideConnected = true
+    }
+
+    @After
+    fun tearDownNetworkOverride() {
+        NetworkConnectivityMonitor.testOverrideConnected = null
+    }
 
     @Test
     fun `app name and manifest permissions and FGS configuration are valid`() {

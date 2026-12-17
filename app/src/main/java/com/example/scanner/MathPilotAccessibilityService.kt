@@ -11,6 +11,7 @@ import android.os.Looper
 import android.provider.Settings
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import android.view.accessibility.AccessibilityWindowInfo
 import com.example.math.MathSolveResult
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -18,6 +19,8 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.suspendCancellableCoroutine
 import java.lang.ref.WeakReference
 import kotlin.coroutines.resume
+import kotlin.math.max
+import kotlin.math.min
 
 /**
  * Tracks live connection status of [MathPilotAccessibilityService] and exposes
@@ -61,10 +64,11 @@ object AccessibilityServiceState {
     fun findAndClickAnswerNode(
         solution: MathSolveResult.Success,
         questionScreenRect: Rect?,
-        overlayScreenRect: Rect?
+        overlayScreenRect: Rect? = null,
+        overlayScreenRects: List<Rect> = listOfNotNull(overlayScreenRect)
     ): String? {
         val service = serviceRef?.get() ?: return null
-        return service.clickMatchingAnswerNode(solution, questionScreenRect, overlayScreenRect)
+        return service.clickMatchingAnswerNode(solution, questionScreenRect, overlayScreenRects)
     }
 }
 
@@ -100,23 +104,33 @@ class MathPilotAccessibilityService : AccessibilityService() {
     }
 
     suspend fun dispatchTapWithFallback(screenX: Float, screenY: Float): Boolean {
-        val root = rootInActiveWindow
-        val activePkg = root?.packageName?.toString()
-        if (activePkg == packageName) {
-            return false
-        }
         if (screenX < 0f || screenY < 0f) return false
 
+        val candidateRoots = collectExternalAppRoots()
+        val activeRoot = rootInActiveWindow
+        val activePkg = activeRoot?.packageName?.toString()
+        if (activePkg == packageName && candidateRoots.isEmpty()) {
+            // Only abort if QuizPilot itself is the foreground activity with no external app window
+            return false
+        }
+
+        // First try a coordinate-based Accessibility node click only if gesture fails,
+        // OR if dispatchGesture succeeds directly on screen coordinates.
         val gestureSucceeded = dispatchTapGesture(screenX, screenY)
         if (gestureSucceeded) return true
 
-        // Fallback: click the smallest clickable AccessibilityNodeInfo containing (screenX, screenY)
-        return root != null && clickClickableNodeAt(root, screenX.toInt(), screenY.toInt())
+        val rootsToTry = if (candidateRoots.isNotEmpty()) candidateRoots else listOfNotNull(activeRoot)
+        for (root in rootsToTry) {
+            if (clickClickableNodeAt(root, screenX.toInt(), screenY.toInt())) {
+                return true
+            }
+        }
+        return false
     }
 
     private suspend fun dispatchTapGesture(screenX: Float, screenY: Float): Boolean {
         val path = Path().apply { moveTo(screenX, screenY) }
-        val stroke = GestureDescription.StrokeDescription(path, 0L, 85L)
+        val stroke = GestureDescription.StrokeDescription(path, 0L, 60L)
         val gesture = GestureDescription.Builder().addStroke(stroke).build()
 
         return suspendCancellableCoroutine { cont ->
@@ -143,21 +157,42 @@ class MathPilotAccessibilityService : AccessibilityService() {
         solution: MathSolveResult.Success,
         questionScreenRect: Rect?,
         overlayScreenRect: Rect?
+    ): String? = clickMatchingAnswerNode(solution, questionScreenRect, listOfNotNull(overlayScreenRect))
+
+    fun clickMatchingAnswerNode(
+        solution: MathSolveResult.Success,
+        questionScreenRect: Rect?,
+        overlayScreenRects: List<Rect>
     ): String? {
-        val root = rootInActiveWindow ?: return null
-        if (root.packageName?.toString() == packageName) return null
         val target = AnswerOptionFinder.buildTargetSpec(solution) ?: return null
+        val roots = collectExternalAppRoots()
+        if (roots.isEmpty()) return null
 
         val matchingNodes = ArrayList<Pair<String, AccessibilityNodeInfo>>()
-        collectMatchingNodes(root, target, questionScreenRect, overlayScreenRect, matchingNodes)
+        for (root in roots) {
+            collectMatchingNodes(root, target, questionScreenRect, overlayScreenRects, matchingNodes)
+        }
         if (matchingNodes.isEmpty()) return null
 
-        // Prefer nodes positioned below the question
-        val sorted = matchingNodes.sortedByDescending { (_, node) ->
+        val sorted = matchingNodes.sortedByDescending { (label, node) ->
             val bounds = Rect()
             node.getBoundsInScreen(bounds)
             var score = 0
-            if (node.isClickable) score += 20
+            if (node.isClickable) {
+                score += 25
+            } else if (hasClickableAncestor(node)) {
+                score += 20
+            }
+            val letter = AnswerOptionFinder.extractOptionLetter(label)
+            if (target.preferredOptionLabel != null && letter != null) {
+                if (letter.equals(target.preferredOptionLabel, ignoreCase = true)) {
+                    score += 40
+                } else {
+                    score -= 35
+                }
+            } else if (letter != null) {
+                score += 12
+            }
             if (questionScreenRect != null && bounds.top >= questionScreenRect.bottom - 10) {
                 score += 30
             }
@@ -165,29 +200,46 @@ class MathPilotAccessibilityService : AccessibilityService() {
         }
 
         for ((label, node) in sorted) {
-            val clicked = performClickUpTree(node)
-            if (clicked) {
+            if (performClickUpTree(node)) {
                 @Suppress("DEPRECATION")
-                matchingNodes.forEach { (_, n) -> if (n !== root) runCatching { n.recycle() } }
+                matchingNodes.forEach { (_, n) -> if (n !in roots) runCatching { n.recycle() } }
                 return label
             }
         }
         @Suppress("DEPRECATION")
-        matchingNodes.forEach { (_, n) -> if (n !== root) runCatching { n.recycle() } }
+        matchingNodes.forEach { (_, n) -> if (n !in roots) runCatching { n.recycle() } }
         return null
+    }
+
+    private fun collectExternalAppRoots(): List<AccessibilityNodeInfo> {
+        val result = ArrayList<AccessibilityNodeInfo>(2)
+        val active = rootInActiveWindow
+        if (active != null && active.packageName?.toString() != packageName) {
+            result.add(active)
+        }
+        val windowList = runCatching { windows }.getOrNull().orEmpty()
+        for (window in windowList) {
+            if (window.type == AccessibilityWindowInfo.TYPE_APPLICATION) {
+                val wRoot = runCatching { window.root }.getOrNull() ?: continue
+                if (wRoot.packageName?.toString() != packageName && result.none { it === wRoot }) {
+                    result.add(wRoot)
+                }
+            }
+        }
+        return result
     }
 
     private fun collectMatchingNodes(
         node: AccessibilityNodeInfo,
         target: TargetAnswerSpec,
         questionScreenRect: Rect?,
-        overlayScreenRect: Rect?,
+        overlayScreenRects: List<Rect>,
         out: MutableList<Pair<String, AccessibilityNodeInfo>>
     ) {
         if (!node.isVisibleToUser) return
         val bounds = Rect()
         node.getBoundsInScreen(bounds)
-        if (overlayScreenRect != null && overlayScreenRect.contains(bounds.centerX(), bounds.centerY())) {
+        if (isInsideAnyOverlay(bounds, overlayScreenRects)) {
             return
         }
 
@@ -210,16 +262,46 @@ class MathPilotAccessibilityService : AccessibilityService() {
 
         for (i in 0 until node.childCount) {
             val child = node.getChild(i) ?: continue
-            collectMatchingNodes(child, target, questionScreenRect, overlayScreenRect, out)
+            collectMatchingNodes(child, target, questionScreenRect, overlayScreenRects, out)
         }
+    }
+
+    private fun isInsideAnyOverlay(bounds: Rect, overlayScreenRects: List<Rect>): Boolean {
+        if (overlayScreenRects.isEmpty()) return false
+        for (rect in overlayScreenRects) {
+            if (rect.contains(bounds.centerX(), bounds.centerY())) return true
+            val interLeft = max(rect.left, bounds.left)
+            val interTop = max(rect.top, bounds.top)
+            val interRight = min(rect.right, bounds.right)
+            val interBottom = min(rect.bottom, bounds.bottom)
+            if (interLeft < interRight && interTop < interBottom) {
+                val interArea = (interRight - interLeft).toLong() * (interBottom - interTop).toLong()
+                val boxArea = (bounds.width().toLong() * bounds.height().toLong()).coerceAtLeast(1L)
+                if (interArea.toFloat() / boxArea.toFloat() > 0.25f) return true
+            }
+        }
+        return false
+    }
+
+    private fun hasClickableAncestor(node: AccessibilityNodeInfo): Boolean {
+        var current: AccessibilityNodeInfo? = node
+        var depth = 0
+        while (current != null && depth < 6) {
+            if (current.isClickable && current.isEnabled) return true
+            current = current.parent
+            depth++
+        }
+        return false
     }
 
     private fun performClickUpTree(node: AccessibilityNodeInfo): Boolean {
         var current: AccessibilityNodeInfo? = node
         var depth = 0
-        while (current != null && depth < 5) {
+        while (current != null && depth < 6) {
             if (current.isClickable && current.isEnabled) {
-                return current.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                if (current.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
+                    return true
+                }
             }
             current = current.parent
             depth++
@@ -229,12 +311,14 @@ class MathPilotAccessibilityService : AccessibilityService() {
 
     private fun clickClickableNodeAt(root: AccessibilityNodeInfo, x: Int, y: Int): Boolean {
         val candidates = ArrayList<Pair<Int, AccessibilityNodeInfo>>()
-        collectClickableContaining(root, x, y, candidates)
-        val smallest = candidates.minByOrNull { it.first }?.second ?: return false
-        return smallest.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+        collectVisibleContaining(root, x, y, candidates)
+        for ((_, node) in candidates.sortedBy { it.first }) {
+            if (performClickUpTree(node)) return true
+        }
+        return false
     }
 
-    private fun collectClickableContaining(
+    private fun collectVisibleContaining(
         node: AccessibilityNodeInfo,
         x: Int,
         y: Int,
@@ -244,12 +328,11 @@ class MathPilotAccessibilityService : AccessibilityService() {
         val bounds = Rect()
         node.getBoundsInScreen(bounds)
         if (!bounds.contains(x, y)) return
-        if (node.isClickable && node.isEnabled) {
-            out.add((bounds.width() * bounds.height()) to node)
-        }
+        val area = bounds.width().coerceAtLeast(1) * bounds.height().coerceAtLeast(1)
+        out.add(area to node)
         for (i in 0 until node.childCount) {
             val child = node.getChild(i) ?: continue
-            collectClickableContaining(child, x, y, out)
+            collectVisibleContaining(child, x, y, out)
         }
     }
 }

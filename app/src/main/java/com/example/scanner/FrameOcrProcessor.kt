@@ -1,6 +1,9 @@
 package com.example.scanner
 
 import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
 import android.graphics.Rect
 import android.media.Image
 import com.google.mlkit.vision.common.InputImage
@@ -62,7 +65,8 @@ internal class FrameOcrProcessor {
     suspend fun processImage(
         image: Image,
         forceScan: Boolean,
-        overlayRectInBitmap: Rect? = null
+        overlayRectInBitmap: Rect? = null,
+        overlayRectsInBitmap: List<Rect> = emptyList()
     ): OcrExtractionOutput {
         val plane = image.planes.firstOrNull()
             ?: return OcrExtractionOutput(emptyList(), emptyMap(), emptyList(), 0, 0, skippedDuplicate = false)
@@ -75,24 +79,58 @@ internal class FrameOcrProcessor {
             return OcrExtractionOutput(emptyList(), emptyMap(), emptyList(), 0, 0, skippedDuplicate = false)
         }
 
+        val excludedRects = buildList {
+            if (overlayRectInBitmap != null) add(overlayRectInBitmap)
+            addAll(overlayRectsInBitmap)
+        }
+
         val fingerprint = computeFingerprint(buffer, width, height, pixelStride, rowStride)
         if (!forceScan && lastFrameFingerprint != null && lastFrameFingerprint == fingerprint) {
             return OcrExtractionOutput(emptyList(), emptyMap(), emptyList(), width, height, skippedDuplicate = true)
         }
         lastFrameFingerprint = fingerprint
 
-        val bitmap = copyImageToBoundedBitmap(buffer, width, height, pixelStride, rowStride)
+        val baseBitmap = copyImageToBoundedBitmap(buffer, width, height, pixelStride, rowStride)
+        val bitmap = maskOverlayRegionsOnBitmap(baseBitmap, excludedRects)
         val bmpW = bitmap.width
         val bmpH = bitmap.height
         return try {
             val inputImage = InputImage.fromBitmap(bitmap, 0)
             val visionText = recognizeAwait(getOrCreateRecognizer(), inputImage)
-            extractStructuredOcr(visionText, bmpW, bmpH, overlayRectInBitmap)
+            extractStructuredOcr(visionText, bmpW, bmpH, excludedRects)
         } finally {
             if (!bitmap.isRecycled) {
                 bitmap.recycle()
             }
         }
+    }
+
+    internal fun maskOverlayRegionsOnBitmap(source: Bitmap, overlayRects: List<Rect>): Bitmap {
+        if (overlayRects.isEmpty()) return source
+        val mutable = if (source.isMutable) {
+            source
+        } else {
+            val copied = source.copy(Bitmap.Config.ARGB_8888, true)
+            if (!source.isRecycled) source.recycle()
+            copied
+        }
+        val canvas = Canvas(mutable)
+        val maskPaint = Paint().apply {
+            color = Color.rgb(15, 23, 42)
+            style = Paint.Style.FILL
+        }
+        for (rect in overlayRects) {
+            val clamped = Rect(
+                rect.left.coerceIn(0, mutable.width),
+                rect.top.coerceIn(0, mutable.height),
+                rect.right.coerceIn(0, mutable.width),
+                rect.bottom.coerceIn(0, mutable.height)
+            )
+            if (clamped.width() > 0 && clamped.height() > 0) {
+                canvas.drawRect(clamped, maskPaint)
+            }
+        }
+        return mutable
     }
 
     private fun copyImageToBoundedBitmap(
@@ -164,7 +202,7 @@ internal class FrameOcrProcessor {
         visionText: Text,
         bitmapWidth: Int,
         bitmapHeight: Int,
-        overlayRectInBitmap: Rect?
+        overlayRectsInBitmap: List<Rect>
     ): OcrExtractionOutput {
         val statusBarBottom = (bitmapHeight * 0.036f).toInt()
         val rawLines = ArrayList<Pair<String, Rect?>>(visionText.textBlocks.size * 2)
@@ -176,20 +214,35 @@ internal class FrameOcrProcessor {
                 val text = line.text.trim()
                 val lineBox = line.boundingBox
                 if (text.isEmpty()) continue
-                if (isExcludedBox(lineBox, statusBarBottom, overlayRectInBitmap)) continue
+                if (isOverlayChromeText(text)) continue
+                if (isExcludedBox(lineBox, statusBarBottom, overlayRectsInBitmap)) continue
 
                 rawLines.add(text to lineBox)
                 if (line.confidence > 0f) {
                     confidences[text] = max(confidences[text] ?: 0f, line.confidence)
                 }
-                answerTokens.add(OcrBoxedText(text, lineBox, isStandaloneElement = false))
+                answerTokens.add(
+                    OcrBoxedText(
+                        text = text,
+                        boundingBox = lineBox,
+                        isStandaloneElement = false,
+                        parentLineText = text
+                    )
+                )
 
                 val lineElements = ArrayList<Pair<String, Rect>>()
                 for (element in line.elements) {
                     val elText = element.text.trim()
                     val elBox = element.boundingBox
-                    if (elText.isNotEmpty() && !isExcludedBox(elBox, statusBarBottom, overlayRectInBitmap)) {
-                        answerTokens.add(OcrBoxedText(elText, elBox, isStandaloneElement = true))
+                    if (elText.isNotEmpty() && !isExcludedBox(elBox, statusBarBottom, overlayRectsInBitmap)) {
+                        answerTokens.add(
+                            OcrBoxedText(
+                                text = elText,
+                                boundingBox = elBox,
+                                isStandaloneElement = true,
+                                parentLineText = text
+                            )
+                        )
                         if (elBox != null) {
                             lineElements.add(elText to elBox)
                         }
@@ -208,7 +261,8 @@ internal class FrameOcrProcessor {
                                 OcrBoxedText(
                                     text = "-$nextTxt",
                                     boundingBox = combinedRect,
-                                    isStandaloneElement = true
+                                    isStandaloneElement = true,
+                                    parentLineText = text
                                 )
                             )
                         }
@@ -238,22 +292,27 @@ internal class FrameOcrProcessor {
         )
     }
 
+    private fun isOverlayChromeText(text: String): Boolean {
+        return OVERLAY_UI_NOISE.matches(text.trim())
+    }
+
     private fun isExcludedBox(
         box: Rect?,
         statusBarBottom: Int,
-        overlayRectInBitmap: Rect?
+        overlayRectsInBitmap: List<Rect>
     ): Boolean {
         if (box == null) return false
         if (box.bottom <= statusBarBottom) return true
-        if (overlayRectInBitmap != null) {
-            val interLeft = max(overlayRectInBitmap.left, box.left)
-            val interTop = max(overlayRectInBitmap.top, box.top)
-            val interRight = min(overlayRectInBitmap.right, box.right)
-            val interBottom = min(overlayRectInBitmap.bottom, box.bottom)
+        for (overlayRect in overlayRectsInBitmap) {
+            if (overlayRect.contains(box.centerX(), box.centerY())) return true
+            val interLeft = max(overlayRect.left, box.left)
+            val interTop = max(overlayRect.top, box.top)
+            val interRight = min(overlayRect.right, box.right)
+            val interBottom = min(overlayRect.bottom, box.bottom)
             if (interLeft < interRight && interTop < interBottom) {
                 val interArea = (interRight - interLeft).toLong() * (interBottom - interTop).toLong()
                 val boxArea = (box.width().toLong() * box.height().toLong()).coerceAtLeast(1L)
-                if (interArea.toFloat() / boxArea.toFloat() > 0.25f) return true
+                if (interArea.toFloat() / boxArea.toFloat() > 0.15f) return true
             }
         }
         return false
@@ -275,9 +334,17 @@ internal class FrameOcrProcessor {
     companion object {
         const val MAX_CAPTURE_EDGE_PX = 1600
 
+        private val OVERLAY_UI_NOISE = Regex(
+            """^(?:Tap:\s*.+|QuizPilot(?:\s+Auto-Select)?|Offline\s*•\s*Math\s*Only|Online\s*•\s*(?:Connected|No\s*Internet)|Offline|Online|No\s*Net|Online\s*req|Select\s*Q|No\s*Q|Scan\s*Now|Solving\.{0,3}|Recognizing\.{0,3}|Scanning\.{0,3}|Paused|Ready|Copy)$""",
+            RegexOption.IGNORE_CASE
+        )
+        private val MCQ_OPTION_START = Regex("""^\(?[A-Da-d1-4]\s*[.):\]]\s+.+$""")
+        private val BARE_NUMBER_ONLY = Regex("""^\(?[+\-−]?\s*\d+(?:\.\d+)?\)?$""")
+
         /**
          * Merges horizontally adjacent OCR lines that sit on the same visual row
-         * (common when quiz UIs render numbers and operators in separate tiles).
+         * (common when quiz UIs render numbers and operators in separate tiles),
+         * while keeping distinct side-by-side MCQ options separated.
          */
         internal fun mergeSameRowLines(lines: List<Pair<String, Rect?>>): List<Pair<String, Rect?>> {
             val boxed = lines.mapNotNull { (txt, box) ->
@@ -313,7 +380,14 @@ internal class FrameOcrProcessor {
                     val prev = current.last()
                     val next = ordered[i]
                     val gap = next.second.left - prev.second.right
-                    if (gap <= maxH * 4.0f) {
+                    val prevTrim = prev.first.trim()
+                    val nextTrim = next.first.trim()
+                    val eitherIsOption = MCQ_OPTION_START.matches(prevTrim) || MCQ_OPTION_START.matches(nextTrim)
+                    val bothBareNumbers = BARE_NUMBER_ONLY.matches(prevTrim) && BARE_NUMBER_ONLY.matches(nextTrim)
+                    val shouldMerge = !eitherIsOption &&
+                        (!bothBareNumbers || gap <= maxH * 0.85f) &&
+                        gap <= maxH * 2.2f
+                    if (shouldMerge) {
                         current.add(next)
                     } else {
                         clusters.add(current)

@@ -32,7 +32,7 @@ sealed class MainQuestionSelection {
 object MainQuestionDetector {
 
     private val UI_CHROME_NOISE = Regex(
-        """^(?:score|level|lives|timer|xp|coins|skip|next|submit|continue|advertisement|sponsored|ad|settings|home|back|quizpilot)\b""",
+        """^(?:score|level|lives|timer|xp|coins|skip|next|submit|continue|advertisement|sponsored|ad|settings|home|back|quizpilot|scan now|no net|online req|select q|tap:\s*\S+)\b""",
         RegexOption.IGNORE_CASE
     )
     private val INTERROGATIVE_OR_IMPERATIVE = Regex(
@@ -102,12 +102,15 @@ object MainQuestionDetector {
             val stem = classified.cleanedQuestion
             if (stem.length < 3) return@mapNotNull null
 
-            val unionBox = cluster.firstNotNullOfOrNull { it.second }?.let { first ->
+            // Use ONLY the non-option stem lines for boundingBox so MCQ options below/beside
+            // the question are NEVER excluded as "inside the question" during auto-clicking.
+            val stemEntries = cluster.filterNot { OPTION_LINE.matches(it.first) }.ifEmpty { cluster }
+            val stemBox = stemEntries.firstNotNullOfOrNull { it.second }?.let { first ->
                 Rect(first).apply {
-                    cluster.forEach { (_, b, _) -> if (b != null) union(b) }
+                    stemEntries.forEach { (_, b, _) -> if (b != null) union(b) }
                 }
             }
-            val score = scoreCandidateBlock(blockText, stem, classified.options.size, unionBox, frameWidth, frameHeight)
+            val score = scoreCandidateBlock(blockText, stem, classified.options.size, stemBox, frameWidth, frameHeight)
             if (score < 22) return@mapNotNull null
 
             val avgConf = cluster.mapNotNull { it.third }.takeIf { it.isNotEmpty() }?.average()?.toFloat()
@@ -115,7 +118,7 @@ object MainQuestionDetector {
                 rawText = blockText,
                 normalizedStem = stem,
                 score = score,
-                boundingBox = unionBox,
+                boundingBox = stemBox,
                 confidence = avgConf
             )
         }.distinctBy { it.normalizedStem.lowercase() }

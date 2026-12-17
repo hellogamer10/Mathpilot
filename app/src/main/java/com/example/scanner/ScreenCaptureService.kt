@@ -80,7 +80,7 @@ class ScreenCaptureService : Service() {
     private var lastSavedSolutionKey: String? = null
     private var lastTapSignature: String? = null
     private var lastTapAtMillis: Long = 0L
-    private var cooldownRetryCount: Int = 0
+    private var pendingAutoClickRetries: Int = 0
 
     private val projectionCallback = object : MediaProjection.Callback() {
         override fun onStop() {
@@ -227,7 +227,7 @@ class ScreenCaptureService : Service() {
         lastSavedSolutionKey = null
         lastTapSignature = null
         lastTapAtMillis = 0L
-        cooldownRetryCount = 0
+        pendingAutoClickRetries = 0
         frameProcessor.resetDeduplication()
 
         val mgr = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
@@ -392,18 +392,18 @@ class ScreenCaptureService : Service() {
         isScanInProgress = true
         try {
             app.scannerSessionRepository.updateStatus(ScannerStatus.RECOGNISING)
-            val overlayBitmapRect = overlayController?.getOverlayBoundsInBitmap(
+            val overlayBitmapRects = overlayController?.getOverlayVisibleRectsInBitmap(
                 bitmapWidth = captureWidth,
                 bitmapHeight = captureHeight,
                 screenWidth = displayWidth,
                 screenHeight = displayHeight
-            )
+            ).orEmpty()
 
             val ocrOutput = withContext(Dispatchers.Default) {
                 frameProcessor.processImage(
                     image = image,
                     forceScan = forceScan,
-                    overlayRectInBitmap = overlayBitmapRect
+                    overlayRectsInBitmap = overlayBitmapRects
                 )
             }
             if (ocrOutput.skippedDuplicate) {
@@ -466,7 +466,7 @@ class ScreenCaptureService : Service() {
                     }
 
                     if (currentSettings.autoSelectAnswerEnabled && a11yConnected) {
-                        val overlayScreenRect = overlayController?.getOverlayBoundsOnScreen()
+                        val overlayScreenRects = overlayController?.getOverlayVisibleRectsOnScreen().orEmpty()
                         val metricsNow = computeDisplayMetrics()
                         val match = withContext(Dispatchers.Default) {
                             AnswerOptionFinder.findBestAnswerOption(
@@ -477,7 +477,7 @@ class ScreenCaptureService : Service() {
                                 bitmapHeight = ocrOutput.bitmapHeight,
                                 screenWidth = metricsNow.rawWidth,
                                 screenHeight = metricsNow.rawHeight,
-                                overlayScreenRect = overlayScreenRect
+                                overlayScreenRects = overlayScreenRects
                             )
                         }
 
@@ -487,14 +487,14 @@ class ScreenCaptureService : Service() {
                         if (match != null) {
                             val sig = "${best.solution.interpretedExpression}=>${match.screenX.toInt() / 24},${match.screenY.toInt() / 24}"
                             val now = System.currentTimeMillis()
-                            inCooldown = sig == lastTapSignature && (now - lastTapAtMillis) < 1600L
+                            inCooldown = !forceScan && sig == lastTapSignature && (now - lastTapAtMillis) < 1600L
 
                             if (!inCooldown) {
                                 val tapped = AccessibilityServiceState.tapAt(match.screenX, match.screenY)
                                 if (tapped) {
                                     lastTapSignature = sig
                                     lastTapAtMillis = System.currentTimeMillis()
-                                    cooldownRetryCount = 0
+                                    pendingAutoClickRetries = 0
                                     selectedLabel = match.matchedText
                                 }
                             }
@@ -516,17 +516,18 @@ class ScreenCaptureService : Service() {
                             val nodeLabel = AccessibilityServiceState.findAndClickAnswerNode(
                                 solution = best.solution,
                                 questionScreenRect = questionScreenRect,
-                                overlayScreenRect = overlayScreenRect
+                                overlayScreenRects = overlayScreenRects
                             )
                             if (nodeLabel != null) {
                                 lastTapSignature = "${best.solution.interpretedExpression}=>node:$nodeLabel"
                                 lastTapAtMillis = System.currentTimeMillis()
-                                cooldownRetryCount = 0
+                                pendingAutoClickRetries = 0
                                 selectedLabel = nodeLabel
                             }
                         }
 
                         if (selectedLabel != null) {
+                            pendingAutoClickRetries = 0
                             if (currentSettings.autoCalculateFromStart) {
                                 lastSavedSolutionKey = null
                                 frameProcessor.resetDeduplication()
@@ -535,23 +536,25 @@ class ScreenCaptureService : Service() {
                             } else {
                                 app.scannerSessionRepository.publishSelectedOnly(selectedLabel)
                             }
-                        } else if (inCooldown && currentSettings.autoCalculateFromStart && cooldownRetryCount < 2) {
-                            cooldownRetryCount++
+                        } else if (pendingAutoClickRetries < 2) {
+                            pendingAutoClickRetries++
                             frameProcessor.resetDeduplication()
                             return true
                         }
+                    } else {
+                        pendingAutoClickRetries = 0
                     }
                 }
                 is QuizSolverCoordinator.OcrSolveOutcome.Ambiguous -> {
-                    cooldownRetryCount = 0
+                    pendingAutoClickRetries = 0
                     app.scannerSessionRepository.publishAmbiguousCandidates(outcome.candidates)
                 }
                 is QuizSolverCoordinator.OcrSolveOutcome.Failed -> {
-                    cooldownRetryCount = 0
+                    pendingAutoClickRetries = 0
                     app.scannerSessionRepository.publishTypedFailure(outcome.failure)
                 }
                 QuizSolverCoordinator.OcrSolveOutcome.NoQuestion -> {
-                    cooldownRetryCount = 0
+                    pendingAutoClickRetries = 0
                     app.scannerSessionRepository.publishNoQuestionFound()
                 }
             }

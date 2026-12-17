@@ -1,6 +1,8 @@
 package com.example
 
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.Color
 import android.graphics.Rect
 import android.os.SystemClock
 import android.view.MotionEvent
@@ -14,8 +16,10 @@ import com.example.data.SettingsRepository
 import com.example.math.MathEngine
 import com.example.math.MathSolveResult
 import com.example.math.ProblemSource
+import com.example.math.SubjectCategory
 import com.example.scanner.AnswerOptionFinder
 import com.example.scanner.FloatingOverlayController
+import com.example.scanner.FrameOcrProcessor
 import com.example.scanner.MainQuestionDetector
 import com.example.scanner.MainQuestionSelection
 import com.example.scanner.OcrBoxedText
@@ -279,6 +283,214 @@ class OverlayAndSelectionTest {
             screenHeight = 1920 // Portrait screen!
         )
         assertNull(match)
+    }
+
+    @Test
+    fun `stacked mcq stem boundingBox never blocks answer clicking across any overlay placement`() {
+        val lines = listOf(
+            "Score: 60" to Rect(520, 90, 680, 130),
+            "What is 5 × 12?" to Rect(60, 220, 540, 280),
+            "A) 50" to Rect(80, 340, 260, 410),
+            "B) 60" to Rect(80, 440, 260, 510),
+            "C) 70" to Rect(80, 540, 260, 610),
+            "D) 80" to Rect(80, 640, 260, 710)
+        )
+        val selection = MainQuestionDetector.detectMainQuestion(lines, 720, 1280)
+        assertTrue(selection is MainQuestionSelection.Single)
+        val primary = (selection as MainQuestionSelection.Single).primary
+        val stemBox = primary.boundingBox
+        assertNotNull(stemBox)
+        // Must cover only the stem ("What is 5 × 12?"), NOT extend down into A) / B) / C) / D)
+        assertTrue("Expected stemBox.bottom <= 290, was ${stemBox!!.bottom}", stemBox.bottom <= 290)
+
+        val sol = MathSolveResult.Success(
+            rawInput = "What is 5 × 12?",
+            interpretedExpression = "5 × 12",
+            answer = "B) 60",
+            steps = listOf("Multiply 5 by 12 = 60"),
+            subject = SubjectCategory.MATHEMATICS,
+            source = ProblemSource.SCREEN_SCAN
+        )
+        val tokens = listOf(
+            OcrBoxedText("Score: 60", Rect(520, 90, 680, 130), isStandaloneElement = false, parentLineText = "Score: 60"),
+            OcrBoxedText("60", Rect(625, 90, 680, 130), isStandaloneElement = true, parentLineText = "Score: 60"),
+            OcrBoxedText("What is 5 × 12?", Rect(60, 220, 540, 280), isStandaloneElement = false, parentLineText = "What is 5 × 12?"),
+            OcrBoxedText("A) 50", Rect(80, 340, 260, 410), isStandaloneElement = false, parentLineText = "A) 50"),
+            OcrBoxedText("B) 60", Rect(80, 440, 260, 510), isStandaloneElement = false, parentLineText = "B) 60"),
+            OcrBoxedText("60", Rect(145, 440, 260, 510), isStandaloneElement = true, parentLineText = "B) 60"),
+            OcrBoxedText("C) 70", Rect(80, 540, 260, 610), isStandaloneElement = false, parentLineText = "C) 70"),
+            OcrBoxedText("D) 80", Rect(80, 640, 260, 710), isStandaloneElement = false, parentLineText = "D) 80")
+        )
+
+        // Test clicking works identically regardless of where floating overlay sits (top, side, bottom, or empty)
+        val overlayPlacements = listOf(
+            emptyList(),
+            listOf(Rect(320, 40, 700, 120)),                  // Top header
+            listOf(Rect(320, 330, 700, 420), Rect(320, 425, 680, 520)), // Right beside Option A/B
+            listOf(Rect(40, 820, 680, 960))                   // Bottom above navbar
+        )
+        for (overlayRects in overlayPlacements) {
+            val match = AnswerOptionFinder.findBestAnswerOption(
+                solution = sol,
+                questionBox = stemBox,
+                tokens = tokens,
+                bitmapWidth = 720,
+                bitmapHeight = 1280,
+                screenWidth = 720,
+                screenHeight = 1280,
+                overlayScreenRects = overlayRects
+            )
+            assertNotNull("Expected answer match for overlay=$overlayRects", match)
+            assertTrue("Expected match in B) 60 y-band (440..510), got ${match!!.screenY}", match.screenY in 440f..510f)
+        }
+    }
+
+    @Test
+    fun `answer option finder handles units subscripts and preferred option letters`() {
+        val speedSol = MathSolveResult.Success(
+            rawInput = "120 km / 2 h",
+            interpretedExpression = "120 km / 2 h",
+            answer = "60 km/h",
+            steps = listOf("Speed = 120 km / 2 h = 60 km/h"),
+            subject = SubjectCategory.PHYSICS,
+            source = ProblemSource.SCREEN_SCAN
+        )
+        val speedTokens = listOf(
+            OcrBoxedText("A) 240", Rect(60, 420, 260, 490), parentLineText = "A) 240"),
+            OcrBoxedText("B) 60", Rect(60, 520, 260, 590), parentLineText = "B) 60")
+        )
+        val speedMatch = AnswerOptionFinder.findBestAnswerOption(
+            solution = speedSol,
+            questionBox = Rect(40, 180, 680, 300),
+            tokens = speedTokens,
+            bitmapWidth = 720,
+            bitmapHeight = 1280,
+            screenWidth = 720,
+            screenHeight = 1280
+        )
+        assertNotNull(speedMatch)
+        assertEquals("B) 60", speedMatch!!.matchedText)
+
+        val chemSol = MathSolveResult.Success(
+            rawInput = "Gas used in photosynthesis?",
+            interpretedExpression = "Gas used in photosynthesis?",
+            answer = "Carbon dioxide (CO₂)",
+            steps = listOf("Plants absorb CO₂ during photosynthesis"),
+            subject = SubjectCategory.BIOLOGY,
+            source = ProblemSource.SCREEN_SCAN
+        )
+        val chemTokens = listOf(
+            OcrBoxedText("A) O2", Rect(60, 420, 260, 490), parentLineText = "A) O2"),
+            OcrBoxedText("B) CO2", Rect(60, 520, 260, 590), parentLineText = "B) CO2")
+        )
+        val chemMatch = AnswerOptionFinder.findBestAnswerOption(
+            solution = chemSol,
+            questionBox = Rect(40, 180, 680, 300),
+            tokens = chemTokens,
+            bitmapWidth = 720,
+            bitmapHeight = 1280,
+            screenWidth = 720,
+            screenHeight = 1280
+        )
+        assertNotNull(chemMatch)
+        assertEquals("B) CO2", chemMatch!!.matchedText)
+    }
+
+    @Test
+    fun `frame processor masks overlay bitmap regions and keeps separate mcq tiles unfused`() {
+        val processor = FrameOcrProcessor()
+        val bmp = Bitmap.createBitmap(200, 200, Bitmap.Config.ARGB_8888)
+        bmp.eraseColor(Color.WHITE)
+        val overlayRect = Rect(20, 20, 120, 70)
+        val masked = processor.maskOverlayRegionsOnBitmap(bmp, listOf(overlayRect))
+        try {
+            // Inside masked overlay region -> dark slate mask (#0F172A)
+            assertEquals(Color.rgb(15, 23, 42), masked.getPixel(50, 45))
+            // Outside overlay region -> untouched white background
+            assertEquals(Color.WHITE, masked.getPixel(150, 150))
+        } finally {
+            if (!masked.isRecycled) masked.recycle()
+        }
+
+        // Side-by-side MCQ tiles on same row MUST NOT merge across option gap
+        val sideBySideOptions = listOf(
+            "24" to Rect(80, 500, 160, 550),
+            "-6" to Rect(280, 500, 360, 550)
+        )
+        val optionMerged = FrameOcrProcessor.mergeSameRowLines(sideBySideOptions)
+        assertTrue("Expected side-by-side bare option tiles not to fuse, got $optionMerged", optionMerged.isEmpty())
+
+        val prefixedOptions = listOf(
+            "A) 24" to Rect(80, 500, 210, 550),
+            "B) 60" to Rect(240, 500, 370, 550)
+        )
+        assertTrue(FrameOcrProcessor.mergeSameRowLines(prefixedOptions).isEmpty())
+
+        // Split horizontal arithmetic expression tiles SHOULD still merge
+        val splitExpr = listOf(
+            "14" to Rect(100, 250, 150, 300),
+            "+" to Rect(165, 255, 195, 295),
+            "27" to Rect(210, 250, 260, 300)
+        )
+        val exprMerged = FrameOcrProcessor.mergeSameRowLines(splitExpr)
+        assertEquals(1, exprMerged.size)
+        assertEquals("14 + 27", exprMerged.first().first)
+    }
+
+    @Test
+    fun `floating overlay visible rects report only bar when pill hidden and separate rects when shown`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val controller = FloatingOverlayController(
+            context = context,
+            onScanNow = {},
+            onTogglePause = {},
+            onCloseOverlay = {}
+        )
+        val (root, _) = controller.buildOverlayViewTree()
+        val hostParent = composeTestRule.activity.findViewById<ViewGroup>(android.R.id.content)
+        val lp = FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.WRAP_CONTENT,
+            FrameLayout.LayoutParams.WRAP_CONTENT
+        )
+        composeTestRule.runOnUiThread {
+            hostParent.addView(root, lp)
+            root.measure(
+                View.MeasureSpec.makeMeasureSpec(1080, View.MeasureSpec.AT_MOST),
+                View.MeasureSpec.makeMeasureSpec(1920, View.MeasureSpec.AT_MOST)
+            )
+            root.layout(0, 0, root.measuredWidth.coerceAtLeast(600), root.measuredHeight.coerceAtLeast(180))
+        }
+        shadowOf(Looper.getMainLooper()).idle()
+
+        try {
+            // Pill hidden initially -> only 1 visible section (control bar)
+            val rectsNoPill = controller.getOverlayVisibleRectsOnScreen()
+            assertEquals(1, rectsNoPill.size)
+
+            // Show result -> pill becomes visible -> 2 distinct visible sections
+            val sol = MathEngine.solve("5 * 12") as MathSolveResult.Success
+            controller.updateState(
+                ScannerUiSnapshot(
+                    status = ScannerStatus.RESULT_FOUND,
+                    latestResult = sol,
+                    offlineOnlyMode = true,
+                    isInternetConnected = false
+                )
+            )
+            composeTestRule.runOnUiThread {
+                root.measure(
+                    View.MeasureSpec.makeMeasureSpec(1080, View.MeasureSpec.AT_MOST),
+                    View.MeasureSpec.makeMeasureSpec(1920, View.MeasureSpec.AT_MOST)
+                )
+                root.layout(0, 0, root.measuredWidth.coerceAtLeast(600), root.measuredHeight.coerceAtLeast(240))
+            }
+            shadowOf(Looper.getMainLooper()).idle()
+
+            val rectsWithPill = controller.getOverlayVisibleRectsOnScreen()
+            assertEquals(2, rectsWithPill.size)
+        } finally {
+            composeTestRule.runOnUiThread { hostParent.removeView(root) }
+        }
     }
 
     private fun assertFalse(value: Boolean) {

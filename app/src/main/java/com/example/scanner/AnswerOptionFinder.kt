@@ -11,7 +11,8 @@ import kotlin.math.min
 data class OcrBoxedText(
     val text: String,
     val boundingBox: Rect?,
-    val isStandaloneElement: Boolean = false
+    val isStandaloneElement: Boolean = false,
+    val parentLineText: String? = null
 )
 
 data class AnswerMatch(
@@ -25,24 +26,35 @@ data class AnswerMatch(
 data class TargetAnswerSpec(
     val exactStrings: Set<String>,
     val numericValue: Double?,
-    val booleanText: String?
+    val booleanText: String?,
+    val preferredOptionLabel: String? = null
 )
 
 /**
  * Matches a solved [MathSolveResult.Success] against on-screen OCR tokens/lines
  * (such as multiple-choice answer buttons, True/False, or text/numeric options) or Accessibility node texts,
- * excluding the question's own bounding box and QuizPilot's floating overlay bounds.
+ * excluding the question stem's own bounding box and QuizPilot's floating overlay rects.
  */
 object AnswerOptionFinder {
 
-    private val OPTION_PREFIX = Regex("""^(?:\(?[A-Da-d]\s*[.):\]]\s*|[A-Da-d]\s+(?=[+\-−]?\d))""")
+    private val OPTION_PREFIX = Regex("""^(?:\(?([A-Da-d])\s*[.):\]]\s*|([A-Da-d])\s+(?=[+\-−]?\d))""")
+    private val LEADING_LETTER_CAPTURE = Regex("""^\(?([A-Da-d])\s*[.):\]]\s*""")
     private val NUMERIC_PREFIX = Regex("""^[1-4]\)\s+""")
     private val EQUALS_PREFIX = Regex("""^=\s*""")
     private val SURROUNDING_BRACKETS = Regex("""^[\[(\{]|[\])\}.,]$""")
+    private val QUESTION_NUMBER_MARKER = Regex("""^\d{1,2}\.$""")
     private val SIMPLE_NUMBER = Regex("""^[+-]?\d+(?:\.\d+)?$""")
     private val SIMPLE_FRACTION = Regex("""^([+-]?\d+)\s*/\s*(\d+)$""")
     private val MIXED_FRACTION = Regex("""^([+-]?\d+)\s+(\d+)\s*/\s*(\d+)$""")
     private val SIMPLE_VAR_VALUE = Regex("""^[a-zA-Z]\s*=\s*(.+)$""")
+    private val TRAILING_UNIT_SUFFIX = Regex(
+        """(?:\s*(?:km/hr|km/h|m/s|cm/s|mph|°c|°f|°k|cm²|m²|km²|cm³|m³|cm2|m2|cm3|m3|kg|mg|km|cm|mm|hrs?|min|sec|kcal|cal|kpa|pa|mol|ohm|khz|mhz|hz|kj|kw|ml|units?|[°cfghjlmnvwkΩ]))+$""",
+        RegexOption.IGNORE_CASE
+    )
+    private val CHROME_PARENT_LINE = Regex(
+        """\b(?:score|level|lives|timer|pts|xp|coins|page|streak|progress|quizpilot|correct|wrong)\b""",
+        RegexOption.IGNORE_CASE
+    )
 
     fun findBestAnswerOption(
         solution: MathSolveResult.Success,
@@ -52,7 +64,8 @@ object AnswerOptionFinder {
         bitmapHeight: Int,
         screenWidth: Int,
         screenHeight: Int,
-        overlayScreenRect: Rect? = null
+        overlayScreenRect: Rect? = null,
+        overlayScreenRects: List<Rect> = listOfNotNull(overlayScreenRect)
     ): AnswerMatch? {
         if (bitmapWidth <= 0 || bitmapHeight <= 0 || screenWidth <= 0 || screenHeight <= 0) {
             return null
@@ -81,27 +94,49 @@ object AnswerOptionFinder {
             if (screenX < 4f || screenX > screenWidth - 4f || screenY < 4f || screenY > screenHeight - 4f) {
                 continue
             }
-            if (overlayScreenRect != null) {
-                val expandedOverlay = Rect(
-                    overlayScreenRect.left - 10,
-                    overlayScreenRect.top - 10,
-                    overlayScreenRect.right + 10,
-                    overlayScreenRect.bottom + 10
-                )
-                if (expandedOverlay.contains(screenX.toInt(), screenY.toInt())) {
-                    continue
-                }
+            if (isInsideAnyOverlayRect(screenX.toInt(), screenY.toInt(), overlayScreenRects)) {
+                continue
             }
 
             if (!matchesTarget(token.text, target)) continue
 
             var score = 10
-            if (token.isStandaloneElement) score += 25
+            val parentLine = token.parentLineText?.trim()
+            if (parentLine != null && CHROME_PARENT_LINE.containsMatchIn(parentLine)) {
+                // Skip score/timer/page counters unless this line literally is an explicit A)-D) choice
+                if (!LEADING_LETTER_CAPTURE.containsMatchIn(parentLine)) {
+                    score -= 60
+                }
+            }
+            if (QUESTION_NUMBER_MARKER.matches(token.text.trim())) {
+                score -= 35
+            }
+
+            if (token.isStandaloneElement) {
+                val cleanOptionContext = parentLine == null ||
+                    LEADING_LETTER_CAPTURE.containsMatchIn(parentLine) ||
+                    parentLine.length <= 28
+                score += if (cleanOptionContext) 25 else 6
+            }
+
+            // Score option prefix match against preferredOptionLabel (e.g. "B) 60")
+            val tokenOrParentPrefix = extractOptionLetter(token.text)
+                ?: parentLine?.let { extractOptionLetter(it) }
+            if (target.preferredOptionLabel != null && tokenOrParentPrefix != null) {
+                if (tokenOrParentPrefix.equals(target.preferredOptionLabel, ignoreCase = true)) {
+                    score += 40
+                } else {
+                    score -= 35
+                }
+            } else if (tokenOrParentPrefix != null) {
+                score += 12
+            }
+
             if (questionBox != null) {
                 if (box.top >= questionBox.bottom - (questionBox.height() / 4)) {
                     score += 30
                 } else if (box.bottom <= questionBox.top) {
-                    score -= 10
+                    score -= 12
                 }
             }
             val relHeight = box.height().toFloat() / bitmapHeight.toFloat()
@@ -114,7 +149,7 @@ object AnswerOptionFinder {
                 screenY = screenY,
                 score = score
             )
-            if (bestMatch == null || candidate.score > bestMatch.score) {
+            if (candidate.score > 0 && (bestMatch == null || candidate.score > bestMatch.score)) {
                 bestMatch = candidate
             }
         }
@@ -122,21 +157,35 @@ object AnswerOptionFinder {
         return bestMatch
     }
 
+    private fun isInsideAnyOverlayRect(x: Int, y: Int, rects: List<Rect>): Boolean {
+        for (rect in rects) {
+            val expanded = Rect(rect.left - 10, rect.top - 10, rect.right + 10, rect.bottom + 10)
+            if (expanded.contains(x, y)) return true
+        }
+        return false
+    }
+
+    fun extractOptionLetter(text: String): String? {
+        val m = LEADING_LETTER_CAPTURE.find(text.trim()) ?: return null
+        return m.groupValues[1].uppercase().takeIf { it.isNotEmpty() }
+    }
+
     fun buildTargetSpec(solution: MathSolveResult.Success): TargetAnswerSpec? {
         var ans = solution.answer.trim()
+        val preferredLetter = extractOptionLetter(ans)
         // If formatted as "B) Mitochondria", allow matching both "B) Mitochondria" and "Mitochondria"
         val optionStripped = OPTION_PREFIX.replace(ans, "").trim()
 
         if (optionStripped.startsWith("True", ignoreCase = true) || ans.startsWith("True", ignoreCase = true)) {
-            return TargetAnswerSpec(setOf("true"), null, "true")
+            return TargetAnswerSpec(setOf("true"), null, "true", preferredLetter)
         }
         if (optionStripped.startsWith("False", ignoreCase = true) || ans.startsWith("False", ignoreCase = true)) {
-            return TargetAnswerSpec(setOf("false"), null, "false")
+            return TargetAnswerSpec(setOf("false"), null, "false", preferredLetter)
         }
         if (ans.equals("Infinite solutions", ignoreCase = true) ||
             ans.equals("No solution", ignoreCase = true)
         ) {
-            return TargetAnswerSpec(setOf(ans.lowercase()), null, null)
+            return TargetAnswerSpec(setOf(ans.lowercase()), null, null, preferredLetter)
         }
 
         val exactStrings = HashSet<String>()
@@ -148,7 +197,7 @@ object AnswerOptionFinder {
 
         val rhs = SIMPLE_VAR_VALUE.matchEntire(ans)?.groupValues?.get(1)?.trim() ?: ans
         if (rhs != ans) {
-            exactStrings.add(normalizeCompareString(ans))
+            exactStrings.add(normalizeCompareString(rhs))
         }
 
         val parenSplit = Regex("""^(.+?)\s*\(([^)]+)\)$""").matchEntire(rhs)
@@ -166,7 +215,7 @@ object AnswerOptionFinder {
         val numericValue = parseSimpleValue(secondaryPart ?: primaryPart)
             ?: parseSimpleValue(primaryPart)
 
-        return TargetAnswerSpec(exactStrings, numericValue, null)
+        return TargetAnswerSpec(exactStrings, numericValue, null, preferredLetter)
     }
 
     fun matchesTarget(rawToken: String, target: TargetAnswerSpec): Boolean {
@@ -221,18 +270,20 @@ object AnswerOptionFinder {
     }
 
     private fun parseSimpleValue(text: String): Double? {
-        val trimmed = text.trim()
-        MIXED_FRACTION.matchEntire(trimmed)?.let { mixed ->
+        val withoutUnits = TRAILING_UNIT_SUFFIX.replace(text.replace(",", "").trim(), "").trim()
+        if (withoutUnits.isEmpty()) return null
+
+        MIXED_FRACTION.matchEntire(withoutUnits)?.let { mixed ->
             val whole = mixed.groupValues[1].toLongOrNull() ?: return null
             val num = mixed.groupValues[2].toLongOrNull() ?: return null
             val den = mixed.groupValues[3].toLongOrNull() ?: return null
             if (den == 0L) return null
-            val sign = if (whole < 0L || trimmed.startsWith("-")) -1L else 1L
+            val sign = if (whole < 0L || withoutUnits.startsWith("-")) -1L else 1L
             val absWhole = abs(whole)
             return ExactNumber.fromRational(Rational(sign * (absWhole * den + num), den)).value
         }
 
-        val compact = trimmed.replace(" ", "")
+        val compact = withoutUnits.replace(" ", "")
         if (SIMPLE_NUMBER.matches(compact)) {
             return compact.toDoubleOrNull()
         }
@@ -247,7 +298,29 @@ object AnswerOptionFinder {
     }
 
     private fun normalizeCompareString(s: String): String {
-        return s.replace(" ", "").lowercase()
+        val mapped = buildString(s.length) {
+            for (ch in s) {
+                when (ch) {
+                    '⁰', '₀' -> append('0')
+                    '¹', '₁' -> append('1')
+                    '²', '₂' -> append('2')
+                    '³', '₃' -> append('3')
+                    '⁴', '₄' -> append('4')
+                    '⁵', '₅' -> append('5')
+                    '⁶', '₆' -> append('6')
+                    '⁷', '₇' -> append('7')
+                    '⁸', '₈' -> append('8')
+                    '⁹', '₉' -> append('9')
+                    '−', '–', '—' -> append('-')
+                    '½' -> append("1/2")
+                    '¼' -> append("1/4")
+                    '¾' -> append("3/4")
+                    ',' -> Unit
+                    else -> if (!ch.isWhitespace()) append(ch.lowercaseChar())
+                }
+            }
+        }
+        return mapped
     }
 
     private fun isOverlappingQuestion(box: Rect, questionBox: Rect?): Boolean {

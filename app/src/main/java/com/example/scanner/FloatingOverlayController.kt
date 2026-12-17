@@ -63,6 +63,7 @@ internal class FloatingOverlayController(
         private set
 
     private var dragHandleArea: View? = null
+    private var barContainer: LinearLayout? = null
     private var statusDot: View? = null
     private var statusLabel: TextView? = null
     internal var modeToggleButton: TextView? = null
@@ -154,6 +155,7 @@ internal class FloatingOverlayController(
             }
             elevation = dp(4).toFloat()
         }
+        barContainer = bar
 
         // Dedicated Left Drag Handle Cluster (App Icon + Status Dot + Fixed-Min-Width Status Label)
         val handleCluster = LinearLayout(context).apply {
@@ -563,12 +565,74 @@ internal class FloatingOverlayController(
         }
     }
 
-    fun getOverlayBoundsOnScreen(): Rect? {
-        val view = rootContainer ?: return null
-        if (view.width <= 0 || view.height <= 0) return null
+    private fun computeViewScreenRect(target: View, root: View, params: WindowManager.LayoutParams?): Rect? {
+        if (target.visibility != View.VISIBLE || target.width <= 0 || target.height <= 0) return null
         val loc = IntArray(2)
-        view.getLocationOnScreen(loc)
-        return Rect(loc[0], loc[1], loc[0] + view.width, loc[1] + view.height)
+        target.getLocationOnScreen(loc)
+        // Fallback to authoritative WindowManager.LayoutParams coordinates when getLocationOnScreen isn't settled yet
+        if (loc[0] == 0 && loc[1] == 0 && params != null && (params.x != 0 || params.y != 0)) {
+            val offsetRect = Rect()
+            target.getDrawingRect(offsetRect)
+            if (root is ViewGroup) {
+                runCatching { root.offsetDescendantRectToMyCoords(target, offsetRect) }
+            }
+            val left = params.x + offsetRect.left
+            val top = params.y + offsetRect.top
+            return Rect(left, top, left + target.width, top + target.height)
+        }
+        return Rect(loc[0], loc[1], loc[0] + target.width, loc[1] + target.height)
+    }
+
+    /**
+     * Returns separate on-screen bounding rectangles for each currently visible overlay section
+     * (control bar and answer pill), avoiding a giant union box over empty transparent space.
+     */
+    fun getOverlayVisibleRectsOnScreen(): List<Rect> {
+        val root = rootContainer ?: return emptyList()
+        if (root.visibility != View.VISIBLE) return emptyList()
+        val lp = layoutParams
+        val rects = ArrayList<Rect>(2)
+        barContainer?.let { bar ->
+            computeViewScreenRect(bar, root, lp)?.let { rects.add(it) }
+        }
+        pillContainer?.let { pill ->
+            if (pill.visibility == View.VISIBLE) {
+                computeViewScreenRect(pill, root, lp)?.let { rects.add(it) }
+            }
+        }
+        if (rects.isEmpty()) {
+            computeViewScreenRect(root, root, lp)?.let { rects.add(it) }
+        }
+        return rects
+    }
+
+    fun getOverlayBoundsOnScreen(): Rect? {
+        val visible = getOverlayVisibleRectsOnScreen()
+        if (visible.isEmpty()) return null
+        return Rect(visible.first()).apply {
+            for (i in 1 until visible.size) union(visible[i])
+        }
+    }
+
+    fun getOverlayVisibleRectsInBitmap(
+        bitmapWidth: Int,
+        bitmapHeight: Int,
+        screenWidth: Int,
+        screenHeight: Int
+    ): List<Rect> {
+        if (bitmapWidth <= 0 || bitmapHeight <= 0 || screenWidth <= 0 || screenHeight <= 0) return emptyList()
+        val scaleX = bitmapWidth.toFloat() / screenWidth.toFloat()
+        val scaleY = bitmapHeight.toFloat() / screenHeight.toFloat()
+        val pad = 6
+        return getOverlayVisibleRectsOnScreen().mapNotNull { screenRect ->
+            val r = Rect(
+                ((screenRect.left * scaleX).toInt() - pad).coerceAtLeast(0),
+                ((screenRect.top * scaleY).toInt() - pad).coerceAtLeast(0),
+                ((screenRect.right * scaleX).toInt() + pad).coerceAtMost(bitmapWidth),
+                ((screenRect.bottom * scaleY).toInt() + pad).coerceAtMost(bitmapHeight)
+            )
+            if (r.width() > 0 && r.height() > 0) r else null
+        }
     }
 
     fun getOverlayBoundsInBitmap(
@@ -577,17 +641,11 @@ internal class FloatingOverlayController(
         screenWidth: Int,
         screenHeight: Int
     ): Rect? {
-        if (bitmapWidth <= 0 || bitmapHeight <= 0 || screenWidth <= 0 || screenHeight <= 0) return null
-        val screenRect = getOverlayBoundsOnScreen() ?: return null
-        val scaleX = bitmapWidth.toFloat() / screenWidth.toFloat()
-        val scaleY = bitmapHeight.toFloat() / screenHeight.toFloat()
-        val pad = 8
-        return Rect(
-            ((screenRect.left * scaleX).toInt() - pad).coerceAtLeast(0),
-            ((screenRect.top * scaleY).toInt() - pad).coerceAtLeast(0),
-            ((screenRect.right * scaleX).toInt() + pad).coerceAtMost(bitmapWidth),
-            ((screenRect.bottom * scaleY).toInt() + pad).coerceAtMost(bitmapHeight)
-        )
+        val rects = getOverlayVisibleRectsInBitmap(bitmapWidth, bitmapHeight, screenWidth, screenHeight)
+        if (rects.isEmpty()) return null
+        return Rect(rects.first()).apply {
+            for (i in 1 until rects.size) union(rects[i])
+        }
     }
 
     fun updateState(snapshot: ScannerUiSnapshot) {
@@ -697,6 +755,7 @@ internal class FloatingOverlayController(
         rootContainer = null
         layoutParams = null
         dragHandleArea = null
+        barContainer = null
         statusDot = null
         statusLabel = null
         modeToggleButton = null

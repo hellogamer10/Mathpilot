@@ -81,6 +81,8 @@ class ScreenCaptureService : Service() {
     private var lastTapSignature: String? = null
     private var lastTapAtMillis: Long = 0L
     private var pendingAutoClickRetries: Int = 0
+    private var pendingForceScan: Boolean = false
+    private var lastOcrOutput: OcrExtractionOutput? = null
 
     private val projectionCallback = object : MediaProjection.Callback() {
         override fun onStop() {
@@ -201,6 +203,13 @@ class ScreenCaptureService : Service() {
 
     private fun toggleOnlineOfflineMode() {
         val nextOffline = !currentSettings.offlineOnlyMode
+        currentSettings = currentSettings.copy(offlineOnlyMode = nextOffline)
+        OverlayTouchDiagnostics.record(
+            FloatingOverlayController.CTRL_MODE_TOGGLE,
+            "SERVICE_ACTION",
+            consumed = true,
+            detail = "nextOffline=$nextOffline"
+        )
         activeSolveJob?.cancel()
         activeSolveJob = null
         frameProcessor.resetDeduplication()
@@ -350,9 +359,25 @@ class ScreenCaptureService : Service() {
 
     private fun triggerSingleScan(forceScan: Boolean, forceFresh: Boolean) {
         if (mediaProjection == null) {
+            OverlayTouchDiagnostics.record(
+                FloatingOverlayController.CTRL_SCAN_NOW,
+                "ACTION_SKIPPED",
+                consumed = true,
+                detail = "mediaProjection=null"
+            )
             app.scannerSessionRepository.updateStatus(
                 ScannerStatus.READY,
                 "Tap Start Scanning to grant screen capture permission."
+            )
+            return
+        }
+        if (isScanInProgress) {
+            pendingForceScan = true
+            OverlayTouchDiagnostics.record(
+                FloatingOverlayController.CTRL_SCAN_NOW,
+                "ACTION_QUEUED",
+                consumed = true,
+                detail = "scan_in_progress"
             )
             return
         }
@@ -366,9 +391,22 @@ class ScreenCaptureService : Service() {
     }
 
     private suspend fun performScanCycle(forceScan: Boolean, forceFresh: Boolean): Boolean {
-        val reader = imageReader ?: return false
+        val reader = imageReader ?: run {
+            if (forceScan) {
+                OverlayTouchDiagnostics.record(
+                    FloatingOverlayController.CTRL_SCAN_NOW,
+                    "ACTION_SKIPPED",
+                    consumed = true,
+                    detail = "imageReader=null"
+                )
+            }
+            return false
+        }
         if (isPaused && !forceScan) return false
-        if (isScanInProgress) return false
+        if (isScanInProgress) {
+            if (forceScan) pendingForceScan = true
+            return false
+        }
 
         // Keep live connectivity status synced
         val connected = NetworkConnectivityMonitor.isConnected(this)
@@ -383,29 +421,68 @@ class ScreenCaptureService : Service() {
             return false
         }
 
-        val image = try {
+        if (forceScan) {
+            app.scannerSessionRepository.updateStatus(ScannerStatus.RECOGNISING)
+        }
+
+        var image = try {
             reader.acquireLatestImage()
         } catch (_: Exception) {
             null
-        } ?: return false
+        }
+        if (image == null && forceScan) {
+            repeat(2) {
+                delay(65L)
+                image = runCatching { reader.acquireLatestImage() }.getOrNull()
+                if (image != null) return@repeat
+            }
+        }
+        val cachedFallback = if (image == null && forceScan) lastOcrOutput else null
+        if (image == null && cachedFallback == null) {
+            if (forceScan) {
+                OverlayTouchDiagnostics.record(
+                    FloatingOverlayController.CTRL_SCAN_NOW,
+                    "ACTION_SKIPPED",
+                    consumed = true,
+                    detail = "no_image_or_cached_frame"
+                )
+                app.scannerSessionRepository.updateStatus(
+                    if (isPaused) ScannerStatus.PAUSED else ScannerStatus.SCANNING,
+                    "Waiting for next screen update..."
+                )
+            }
+            return false
+        }
 
         isScanInProgress = true
         try {
-            app.scannerSessionRepository.updateStatus(ScannerStatus.RECOGNISING)
-            val overlayBitmapRects = overlayController?.getOverlayVisibleRectsInBitmap(
-                bitmapWidth = captureWidth,
-                bitmapHeight = captureHeight,
-                screenWidth = displayWidth,
-                screenHeight = displayHeight
-            ).orEmpty()
-
-            val ocrOutput = withContext(Dispatchers.Default) {
-                frameProcessor.processImage(
-                    image = image,
-                    forceScan = forceScan,
-                    overlayRectsInBitmap = overlayBitmapRects
-                )
+            if (!forceScan) {
+                app.scannerSessionRepository.updateStatus(ScannerStatus.RECOGNISING)
             }
+            val ocrOutput = if (image != null) {
+                val activeImage = image!!
+                val overlayBitmapRects = overlayController?.getOverlayVisibleRectsInBitmap(
+                    bitmapWidth = captureWidth,
+                    bitmapHeight = captureHeight,
+                    screenWidth = displayWidth,
+                    screenHeight = displayHeight
+                ).orEmpty()
+
+                val fresh = withContext(Dispatchers.Default) {
+                    frameProcessor.processImage(
+                        image = activeImage,
+                        forceScan = forceScan,
+                        overlayRectsInBitmap = overlayBitmapRects
+                    )
+                }
+                if (!fresh.skippedDuplicate) {
+                    lastOcrOutput = fresh
+                }
+                fresh
+            } else {
+                cachedFallback!!.copy(skippedDuplicate = false)
+            }
+
             if (ocrOutput.skippedDuplicate) {
                 app.scannerSessionRepository.updateStatus(
                     if (isPaused) ScannerStatus.PAUSED else ScannerStatus.SCANNING
@@ -568,7 +645,15 @@ class ScreenCaptureService : Service() {
             return false
         } finally {
             isScanInProgress = false
-            runCatching { image.close() }
+            runCatching { image?.close() }
+            if (pendingForceScan && mediaProjection != null) {
+                pendingForceScan = false
+                mainHandler.post {
+                    if (mediaProjection != null) {
+                        triggerSingleScan(forceScan = true, forceFresh = true)
+                    }
+                }
+            }
         }
     }
 
@@ -577,8 +662,22 @@ class ScreenCaptureService : Service() {
     }
 
     private fun setPaused(paused: Boolean) {
-        if (mediaProjection == null) return
+        if (mediaProjection == null) {
+            OverlayTouchDiagnostics.record(
+                FloatingOverlayController.CTRL_PAUSE_RESUME,
+                "ACTION_SKIPPED",
+                consumed = true,
+                detail = "mediaProjection=null"
+            )
+            return
+        }
         isPaused = paused
+        OverlayTouchDiagnostics.record(
+            FloatingOverlayController.CTRL_PAUSE_RESUME,
+            "SERVICE_ACTION",
+            consumed = true,
+            detail = "paused=$paused"
+        )
         if (paused) {
             scanLoopJob?.cancel()
             scanLoopJob = null
@@ -595,6 +694,13 @@ class ScreenCaptureService : Service() {
     }
 
     private fun stopAllAndFinish() {
+        OverlayTouchDiagnostics.record(
+            FloatingOverlayController.CTRL_CLOSE,
+            "SERVICE_ACTION",
+            consumed = true,
+            detail = "stopAllAndFinish"
+        )
+        pendingForceScan = false
         scanLoopJob?.cancel()
         scanLoopJob = null
         activeSolveJob?.cancel()
@@ -609,6 +715,8 @@ class ScreenCaptureService : Service() {
     }
 
     private fun releaseCaptureResources() {
+        lastOcrOutput = null
+        pendingForceScan = false
         runCatching { virtualDisplay?.release() }
         virtualDisplay = null
         runCatching { imageReader?.close() }

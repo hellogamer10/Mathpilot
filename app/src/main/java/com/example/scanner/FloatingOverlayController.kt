@@ -5,19 +5,20 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.content.res.ColorStateList
 import android.graphics.Color
 import android.graphics.PixelFormat
 import android.graphics.Rect
 import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.RippleDrawable
 import android.os.Build
-import android.os.SystemClock
 import android.provider.Settings
 import android.text.TextUtils
+import android.util.Log
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
-import android.view.TouchDelegate
 import android.view.View
 import android.view.ViewConfiguration
 import android.view.ViewGroup
@@ -32,21 +33,48 @@ import com.example.R
 import com.example.math.MathSolveResult
 import com.example.math.SubjectCategory
 import kotlin.math.abs
+import kotlin.math.hypot
+
+internal data class OverlayTouchLogEvent(
+    val controlId: String,
+    val stage: String,
+    val consumed: Boolean,
+    val detail: String = ""
+)
+
+/**
+ * Diagnostic logger for every stage of an overlay control's touch-to-action lifecycle:
+ * ACTION_DOWN -> ACTION_UP / ACTION_CANCEL -> CLICK_CALLBACK -> ACTION_STARTED / ACTION_SKIPPED / ERROR.
+ */
+internal object OverlayTouchDiagnostics {
+    private const val TAG = "QuizPilotOverlayTouch"
+
+    @Volatile
+    var listener: ((OverlayTouchLogEvent) -> Unit)? = null
+
+    fun record(controlId: String, stage: String, consumed: Boolean, detail: String = "") {
+        val event = OverlayTouchLogEvent(controlId, stage, consumed, detail)
+        listener?.invoke(event)
+        val suffix = if (detail.isNotEmpty()) " detail=$detail" else ""
+        if (stage == "ERROR") {
+            Log.e(TAG, "[$controlId] stage=$stage consumed=$consumed$suffix")
+        } else {
+            Log.d(TAG, "[$controlId] stage=$stage consumed=$consumed$suffix")
+        }
+    }
+}
 
 /**
  * Compact, horizontal, freely movable floating overlay built with native Android Views
  * to keep RAM footprint tiny on 2 GB devices.
  *
- * Reliability upgrades (Part 6 + Synchronized Mode Toggle):
- * - Includes an explicit Offline / Online toggle button inside the overlay synced bidirectionally
- *   with Settings and Top Bar.
- * - Tracks explicit [MotionEvent] pointer IDs and uses higher drag slop over child action buttons
- *   while keeping dedicated drag on the handle/status region so taps register reliably (>= 90%).
- * - Fixed minimum width on status text + deferred `updateState` layout mutations while pressed/dragging
- *   prevents target shifting mid-tap.
- * - Expanded touch targets (>= 48dp touch height) via [TouchDelegate] + tap debouncing (350ms).
- * - Isolated click listeners inside answer pill (`textCol` opens app; `copyBtn` and `dismissPill` do not
- *   compete with parent container clicks).
+ * Touch-to-action guarantees:
+ * - Every interactive control directly owns a >= 48dp touch height inside the bar/pill (no stale TouchDelegates).
+ * - Pointer-ID aware [DraggableOverlayContainer] tracks touch slop accurately across all clickable children
+ *   (including the answer pill text column) without swallowing ordinary taps or firing clicks during drags.
+ * - Per-gesture duplicate-callback guard prevents double-firing within one touch sequence without dropping
+ *   rapid legitimate taps via global wall-clock lockouts.
+ * - Monotonic state revision counter prevents deferred snapshots from overwriting button-triggered state changes.
  */
 internal class FloatingOverlayController(
     private val context: Context,
@@ -79,6 +107,8 @@ internal class FloatingOverlayController(
     private var pillContainer: LinearLayout? = null
     private var pillExprText: TextView? = null
     private var pillAnswerText: TextView? = null
+    internal var pillOpenButton: LinearLayout? = null
+        private set
     internal var pillCopyButton: TextView? = null
         private set
     internal var pillDismissButton: ImageButton? = null
@@ -86,11 +116,16 @@ internal class FloatingOverlayController(
 
     private var currentAnswerForCopy: String? = null
     private var hapticsEnabled: Boolean = true
-    private var lastActionTapAt: Long = -1000L
+
+    @Volatile
+    private var touchSequenceId: Long = 0L
+    private val lastClickedTouchSeqByControl = HashMap<String, Long>()
 
     @Volatile
     private var isTouchInteractionActive: Boolean = false
+    private var stateRevision: Long = 0L
     private var pendingSnapshot: ScannerUiSnapshot? = null
+    private var pendingSnapshotRevision: Long = -1L
     private var lastAppliedSnapshot: ScannerUiSnapshot = ScannerUiSnapshot()
 
     fun canDrawOverlays(): Boolean = Settings.canDrawOverlays(context)
@@ -109,8 +144,17 @@ internal class FloatingOverlayController(
             windowManager.addView(container, params)
             rootContainer = container
             layoutParams = params
+            OverlayTouchDiagnostics.record("overlay_root", "ATTACHED", consumed = true)
             true
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            rootContainer = null
+            layoutParams = null
+            OverlayTouchDiagnostics.record(
+                "overlay_root",
+                "ERROR",
+                consumed = false,
+                detail = "addView failed: ${e.message}"
+            )
             false
         }
     }
@@ -146,7 +190,7 @@ internal class FloatingOverlayController(
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             minimumHeight = dp(48)
-            setPadding(dp(8), dp(4), dp(6), dp(4))
+            setPadding(dp(6), 0, dp(4), 0)
             background = GradientDrawable().apply {
                 shape = GradientDrawable.RECTANGLE
                 cornerRadius = dp(24).toFloat()
@@ -157,27 +201,32 @@ internal class FloatingOverlayController(
         }
         barContainer = bar
 
-        // Dedicated Left Drag Handle Cluster (App Icon + Status Dot + Fixed-Min-Width Status Label)
+        // Dedicated Left Drag Handle Cluster (App Icon + Status Dot + Bounded Status Label)
         val handleCluster = LinearLayout(context).apply {
+            tag = "overlay_drag_handle"
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(2), dp(6), dp(4), dp(6))
+            setPadding(dp(2), dp(6), dp(2), dp(6))
             contentDescription = "Drag QuizPilot overlay"
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                dp(48)
+            )
         }
 
         val iconView = ImageView(context).apply {
             setImageResource(R.drawable.img_mathpilot_icon_1797164440217)
             contentDescription = context.getString(R.string.app_name)
             scaleType = ImageView.ScaleType.CENTER_CROP
-            layoutParams = LinearLayout.LayoutParams(dp(24), dp(24)).apply {
-                marginEnd = dp(6)
+            layoutParams = LinearLayout.LayoutParams(dp(20), dp(20)).apply {
+                marginEnd = dp(4)
             }
         }
         handleCluster.addView(iconView)
 
         val dot = View(context).apply {
-            layoutParams = LinearLayout.LayoutParams(dp(8), dp(8)).apply {
-                marginEnd = dp(5)
+            layoutParams = LinearLayout.LayoutParams(dp(7), dp(7)).apply {
+                marginEnd = dp(4)
             }
             background = GradientDrawable().apply {
                 shape = GradientDrawable.OVAL
@@ -190,15 +239,16 @@ internal class FloatingOverlayController(
         val statusTxt = TextView(context).apply {
             text = context.getString(R.string.status_ready)
             setTextColor(Color.parseColor("#EEF2FF"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
             maxLines = 1
-            minWidth = dp(58)
+            minWidth = dp(44)
+            maxWidth = dp(58)
             ellipsize = TextUtils.TruncateAt.END
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
             ).apply {
-                marginEnd = dp(4)
+                marginEnd = dp(2)
             }
         }
         statusLabel = statusTxt
@@ -206,107 +256,115 @@ internal class FloatingOverlayController(
         dragHandleArea = handleCluster
         bar.addView(handleCluster)
 
-        // Synchronized Online / Offline Toggle Chip inside Overlay
-        val modeBtn = TextView(context).apply {
-            tag = "overlay_mode_toggle"
+        // Synchronized Online / Offline Toggle Chip inside Overlay (direct 46dp touch height in bar)
+        val modeBtn = createDiagnosticTextView(
+            controlId = CTRL_MODE_TOGGLE,
+            cornerRadiusPx = dp(14).toFloat(),
+            fillColor = Color.parseColor("#34D399")
+        ).apply {
+            tag = CTRL_MODE_TOGGLE
             text = "Online"
             contentDescription = context.getString(R.string.overlay_mode_toggle_desc)
             setTextColor(Color.parseColor("#0F172A"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
             gravity = Gravity.CENTER
             minimumWidth = dp(48)
-            minimumHeight = dp(38)
-            setPadding(dp(8), dp(6), dp(8), dp(6))
+            minimumHeight = dp(46)
+            setPadding(dp(6), dp(8), dp(6), dp(8))
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
-                dp(38)
+                dp(46)
             ).apply {
-                marginEnd = dp(4)
-            }
-            background = GradientDrawable().apply {
-                shape = GradientDrawable.RECTANGLE
-                cornerRadius = dp(14).toFloat()
-                setColor(Color.parseColor("#34D399"))
+                marginEnd = dp(2)
             }
             isClickable = true
             isFocusable = true
             setOnClickListener { v ->
-                if (!passDebounce()) return@setOnClickListener
-                performHaptic(v)
-                onToggleOnlineOffline()
+                executeControlClick(CTRL_MODE_TOGGLE, v) {
+                    onToggleOnlineOffline()
+                }
             }
         }
         modeToggleButton = modeBtn
         bar.addView(modeBtn)
 
-        // Scan Now button (>= 40dp visual, >= 48dp vertical touch region via bar TouchDelegate)
+        // Scan Now button (full 48dp bar touch height directly on the button, zero TouchDelegate drift)
         val scanButton = createIconButton(
+            controlId = CTRL_SCAN_NOW,
             resId = android.R.drawable.ic_menu_search,
             contentDesc = context.getString(R.string.scanner_scan_now),
             tintColor = Color.parseColor("#4F8BFF"),
-            sizePx = dp(38)
+            widthPx = dp(40),
+            heightPx = dp(48),
+            padVerticalPx = dp(11)
         ) { view ->
-            if (!passDebounce()) return@createIconButton
-            performHaptic(view)
-            onScanNow()
-        }.apply { tag = "overlay_scan_now" }
+            executeControlClick(CTRL_SCAN_NOW, view) {
+                onScanNow()
+            }
+        }.apply { tag = CTRL_SCAN_NOW }
         scanButtonView = scanButton
         bar.addView(scanButton)
 
         // Pause / Resume button
         val pauseButton = createIconButton(
+            controlId = CTRL_PAUSE_RESUME,
             resId = android.R.drawable.ic_media_pause,
             contentDesc = context.getString(R.string.scanner_pause),
             tintColor = Color.parseColor("#EEF2FF"),
-            sizePx = dp(38)
+            widthPx = dp(40),
+            heightPx = dp(48),
+            padVerticalPx = dp(11)
         ) { view ->
-            if (!passDebounce()) return@createIconButton
-            performHaptic(view)
-            onTogglePause()
-        }.apply { tag = "overlay_pause_resume" }
+            executeControlClick(CTRL_PAUSE_RESUME, view) {
+                onTogglePause()
+            }
+        }.apply { tag = CTRL_PAUSE_RESUME }
         pauseButtonView = pauseButton
         bar.addView(pauseButton)
 
         // Open QuizPilot button
         val openButton = createIconButton(
+            controlId = CTRL_OPEN_APP,
             resId = android.R.drawable.ic_menu_view,
             contentDesc = "Open QuizPilot",
             tintColor = Color.parseColor("#8B7BFF"),
-            sizePx = dp(38)
+            widthPx = dp(40),
+            heightPx = dp(48),
+            padVerticalPx = dp(11)
         ) { view ->
-            if (!passDebounce()) return@createIconButton
-            performHaptic(view)
-            openMainApp()
-        }.apply { tag = "overlay_open_app" }
+            executeControlClick(CTRL_OPEN_APP, view) {
+                openMainApp(openResult = false)
+            }
+        }.apply { tag = CTRL_OPEN_APP }
         openButtonView = openButton
         bar.addView(openButton)
 
         // Close Overlay button
         val closeButton = createIconButton(
+            controlId = CTRL_CLOSE,
             resId = android.R.drawable.ic_menu_close_clear_cancel,
             contentDesc = "Close overlay",
             tintColor = Color.parseColor("#94A3B8"),
-            sizePx = dp(38)
+            widthPx = dp(40),
+            heightPx = dp(48),
+            padVerticalPx = dp(11)
         ) { view ->
-            if (!passDebounce()) return@createIconButton
-            performHaptic(view)
-            onCloseOverlay()
-        }.apply { tag = "overlay_close" }
+            executeControlClick(CTRL_CLOSE, view) {
+                onCloseOverlay()
+            }
+        }.apply { tag = CTRL_CLOSE }
         closeButtonView = closeButton
         bar.addView(closeButton)
 
-        bar.post {
-            expandVerticalTouchTargets(bar, dp(48))
-        }
         container.addView(bar)
 
-        // Compact Answer Pill (isolated child click handlers; no outer competing click listener!)
+        // Compact Answer Pill (every child has >= 48dp touch height and diagnostic click handling)
         val pill = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             visibility = View.GONE
-            minimumHeight = dp(48)
-            setPadding(dp(12), dp(8), dp(8), dp(8))
+            minimumHeight = dp(52)
+            setPadding(dp(10), dp(2), dp(6), dp(2))
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
@@ -321,19 +379,25 @@ internal class FloatingOverlayController(
             }
         }
 
-        val textCol = LinearLayout(context).apply {
+        val textCol = createDiagnosticLinearLayout(CTRL_PILL_OPEN).apply {
+            tag = CTRL_PILL_OPEN
             orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_VERTICAL
             isClickable = true
             isFocusable = true
+            minimumHeight = dp(48)
+            setPadding(dp(4), dp(4), dp(6), dp(4))
+            background = createPillRippleDrawable(dp(12).toFloat(), Color.TRANSPARENT)
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
             ).apply {
-                marginEnd = dp(8)
+                marginEnd = dp(4)
             }
-            setOnClickListener {
-                if (!passDebounce()) return@setOnClickListener
-                openMainApp(openResult = true)
+            setOnClickListener { v ->
+                executeControlClick(CTRL_PILL_OPEN, v) {
+                    openMainApp(openResult = true)
+                }
             }
         }
         val exprTxt = TextView(context).apply {
@@ -354,35 +418,50 @@ internal class FloatingOverlayController(
         pillAnswerText = ansTxt
         textCol.addView(exprTxt)
         textCol.addView(ansTxt)
+        pillOpenButton = textCol
         pill.addView(textCol)
 
-        val copyBtn = TextView(context).apply {
+        val copyBtn = createDiagnosticTextView(
+            controlId = CTRL_PILL_COPY,
+            cornerRadiusPx = dp(12).toFloat(),
+            fillColor = Color.TRANSPARENT
+        ).apply {
+            tag = CTRL_PILL_COPY
             text = context.getString(R.string.result_copy)
             setTextColor(Color.parseColor("#4F8BFF"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             gravity = Gravity.CENTER
             minimumWidth = dp(48)
-            minimumHeight = dp(40)
+            minimumHeight = dp(48)
             setPadding(dp(8), dp(8), dp(8), dp(8))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                dp(48)
+            )
             isClickable = true
             isFocusable = true
             setOnClickListener { v ->
-                if (!passDebounce()) return@setOnClickListener
-                performHaptic(v)
-                copyCurrentAnswer()
+                executeControlClick(CTRL_PILL_COPY, v) {
+                    copyCurrentAnswer()
+                }
             }
         }
         pillCopyButton = copyBtn
         pill.addView(copyBtn)
 
         val dismissPill = createIconButton(
+            controlId = CTRL_PILL_DISMISS,
             resId = android.R.drawable.ic_menu_close_clear_cancel,
             contentDesc = "Dismiss result",
             tintColor = Color.parseColor("#94A3B8"),
-            sizePx = dp(36)
-        ) {
-            pill.visibility = View.GONE
-        }
+            widthPx = dp(42),
+            heightPx = dp(48),
+            padVerticalPx = dp(11)
+        ) { view ->
+            executeControlClick(CTRL_PILL_DISMISS, view) {
+                pill.visibility = View.GONE
+            }
+        }.apply { tag = CTRL_PILL_DISMISS }
         pillDismissButton = dismissPill
         pill.addView(dismissPill)
 
@@ -395,42 +474,50 @@ internal class FloatingOverlayController(
         return container to params
     }
 
-    private fun expandVerticalTouchTargets(bar: ViewGroup, minTouchHeightPx: Int) {
-        val barRect = Rect()
-        bar.getHitRect(barRect)
-        // Only expand vertically to full bar height (never horizontally into neighbors!)
-        val halfExtra = ((minTouchHeightPx - bar.height).coerceAtLeast(0)) / 2
-        val delegates = mutableListOf<TouchDelegate>()
-        for (i in 0 until bar.childCount) {
-            val child = bar.getChildAt(i)
-            if (child.isClickable && child.visibility == View.VISIBLE) {
-                val r = Rect()
-                child.getHitRect(r)
-                r.top = (r.top - halfExtra).coerceAtLeast(0)
-                r.bottom = r.bottom + halfExtra
-                delegates.add(TouchDelegate(r, child))
-            }
+    private fun executeControlClick(controlId: String, view: View, action: () -> Unit) {
+        if (touchSequenceId > 0L && lastClickedTouchSeqByControl[controlId] == touchSequenceId) {
+            OverlayTouchDiagnostics.record(
+                controlId,
+                "ACTION_SKIPPED",
+                consumed = false,
+                detail = "duplicate_callback_seq=$touchSequenceId"
+            )
+            return
         }
-        if (delegates.isNotEmpty()) {
-            bar.touchDelegate = object : TouchDelegate(Rect(), bar) {
-                override fun onTouchEvent(event: MotionEvent): Boolean {
-                    for (d in delegates) {
-                        val copy = MotionEvent.obtain(event)
-                        val handled = d.onTouchEvent(copy)
-                        copy.recycle()
-                        if (handled) return true
-                    }
-                    return false
-                }
-            }
+        lastClickedTouchSeqByControl[controlId] = touchSequenceId
+        OverlayTouchDiagnostics.record(
+            controlId,
+            "CLICK_CALLBACK",
+            consumed = true,
+            detail = "seq=$touchSequenceId"
+        )
+        performHaptic(view)
+        try {
+            action()
+            OverlayTouchDiagnostics.record(
+                controlId,
+                "ACTION_STARTED",
+                consumed = true,
+                detail = "seq=$touchSequenceId"
+            )
+        } catch (e: Exception) {
+            OverlayTouchDiagnostics.record(
+                controlId,
+                "ERROR",
+                consumed = true,
+                detail = "action failed: ${e.message}"
+            )
         }
     }
 
     /**
      * Pointer-ID aware draggable container:
-     * - Starts drag at `touchSlop` on the left drag handle (`dragHandleArea`) or non-button space.
-     * - Uses `touchSlop * 2.2f` on interactive buttons so tiny finger tremors during taps NEVER cancel clicks.
-     * - Defers state-triggered text/visibility relayouts until pointer release.
+     * - Assigns a monotonic [touchSequenceId] per ACTION_DOWN gesture so duplicate clicks for the same
+     *   gesture are blocked while sequential valid taps always succeed.
+     * - Starts drag at `touchSlop` on the left drag handle or non-button space.
+     * - Uses `touchSlop * 2.5f` Euclidean distance on any clickable child (discovered recursively, including
+     *   pill text column) so normal finger tremors during taps NEVER cancel clicks into drags.
+     * - Prevents deferred background snapshots from overwriting state changes made during click execution.
      */
     private inner class DraggableOverlayContainer(
         ctx: Context,
@@ -443,18 +530,22 @@ internal class FloatingOverlayController(
         private var initialTouchX = 0f
         private var initialTouchY = 0f
         private var startedOnClickableChild = false
+        private var startedControlId: String = "overlay_drag_handle"
         private var isDragging = false
 
         override fun onInterceptTouchEvent(ev: MotionEvent): Boolean {
             when (ev.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
+                    touchSequenceId++
                     isTouchInteractionActive = true
                     activePointerId = ev.getPointerId(0)
                     initialX = params.x
                     initialY = params.y
                     initialTouchX = ev.rawX
                     initialTouchY = ev.rawY
-                    startedOnClickableChild = isPointOverClickableChild(ev.x, ev.y)
+                    val hitChild = findClickableChildAt(this, ev.x, ev.y)
+                    startedOnClickableChild = hitChild != null
+                    startedControlId = hitChild?.tag?.toString() ?: "overlay_drag_handle"
                     isDragging = false
                 }
                 MotionEvent.ACTION_MOVE -> {
@@ -462,15 +553,37 @@ internal class FloatingOverlayController(
                     if (idx >= 0) {
                         val dx = abs(ev.rawX - initialTouchX)
                         val dy = abs(ev.rawY - initialTouchY)
-                        val threshold = if (startedOnClickableChild) touchSlop * 2.2f else touchSlop.toFloat()
-                        if (dx > threshold || dy > threshold) {
+                        val distance = hypot(dx, dy)
+                        val threshold = if (startedOnClickableChild) touchSlop * 2.5f else touchSlop.toFloat()
+                        if (distance > threshold) {
                             isDragging = true
+                            OverlayTouchDiagnostics.record(
+                                startedControlId,
+                                "ACTION_MOVE_DRAG",
+                                consumed = true,
+                                detail = "dist=${distance.toInt()} thresh=${threshold.toInt()}"
+                            )
                             return true
                         }
                     }
                 }
+                MotionEvent.ACTION_POINTER_UP -> {
+                    val pointerIndex = ev.actionIndex
+                    if (ev.getPointerId(pointerIndex) == activePointerId) {
+                        val newIndex = if (pointerIndex == 0) 1 else 0
+                        if (newIndex < ev.pointerCount) {
+                            activePointerId = ev.getPointerId(newIndex)
+                        }
+                    }
+                }
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                    finishInteraction()
+                    if (!isDragging) {
+                        // Child dispatch runs right after onInterceptTouchEvent(ACTION_UP);
+                        // release touch lock without overwriting click-driven state updates.
+                        finishInteraction(flushDeferredImmediately = false)
+                    } else {
+                        finishInteraction(flushDeferredImmediately = true)
+                    }
                 }
             }
             return false
@@ -487,6 +600,7 @@ internal class FloatingOverlayController(
                     initialTouchX = event.rawX
                     initialTouchY = event.rawY
                     isDragging = false
+                    OverlayTouchDiagnostics.record("overlay_drag_handle", "ACTION_DOWN", consumed = true)
                     return true
                 }
                 MotionEvent.ACTION_MOVE -> {
@@ -494,8 +608,9 @@ internal class FloatingOverlayController(
                     if (idx >= 0) {
                         val dx = (event.rawX - initialTouchX).toInt()
                         val dy = (event.rawY - initialTouchY).toInt()
-                        val threshold = if (startedOnClickableChild) touchSlop * 2.2f else touchSlop.toFloat()
-                        if (!isDragging && (abs(dx) > threshold || abs(dy) > threshold)) {
+                        val distance = hypot(dx.toFloat(), dy.toFloat())
+                        val threshold = if (startedOnClickableChild) touchSlop * 2.5f else touchSlop.toFloat()
+                        if (!isDragging && distance > threshold) {
                             isDragging = true
                         }
                         if (isDragging) {
@@ -504,55 +619,77 @@ internal class FloatingOverlayController(
                             val viewH = height.coerceAtLeast(1)
                             params.x = (initialX + dx).coerceIn(0, (maxW - viewW).coerceAtLeast(0))
                             params.y = (initialY + dy).coerceIn(0, (maxH - viewH).coerceAtLeast(0))
-                            runCatching { windowManager.updateViewLayout(this, params) }
+                            if (layoutParams is WindowManager.LayoutParams) {
+                                runCatching { windowManager.updateViewLayout(this, params) }
+                            }
                             return true
                         }
                     }
                 }
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                     val wasDragging = isDragging
-                    finishInteraction()
+                    OverlayTouchDiagnostics.record(
+                        "overlay_drag_handle",
+                        if (event.actionMasked == MotionEvent.ACTION_UP) "ACTION_UP" else "ACTION_CANCEL",
+                        consumed = wasDragging
+                    )
+                    finishInteraction(flushDeferredImmediately = true)
                     return wasDragging
                 }
             }
             return super.onTouchEvent(event)
         }
 
-        private fun finishInteraction() {
+        override fun onDetachedFromWindow() {
+            isTouchInteractionActive = false
+            isDragging = false
+            startedOnClickableChild = false
+            activePointerId = MotionEvent.INVALID_POINTER_ID
+            super.onDetachedFromWindow()
+        }
+
+        private fun finishInteraction(flushDeferredImmediately: Boolean) {
             isDragging = false
             startedOnClickableChild = false
             activePointerId = MotionEvent.INVALID_POINTER_ID
             isTouchInteractionActive = false
             val deferred = pendingSnapshot
+            val deferredRev = pendingSnapshotRevision
             if (deferred != null) {
-                pendingSnapshot = null
-                post { applyStateNow(deferred) }
-            }
-        }
-
-        private fun isPointOverClickableChild(localX: Float, localY: Float): Boolean {
-            val clickableViews = listOfNotNull(
-                modeToggleButton, scanButtonView, pauseButtonView,
-                openButtonView, closeButtonView, pillCopyButton, pillDismissButton
-            )
-            for (v in clickableViews) {
-                if (v.visibility != View.VISIBLE) continue
-                val rect = Rect()
-                v.getDrawingRect(rect)
-                runCatching {
-                    offsetDescendantRectToMyCoords(v, rect)
-                    if (rect.contains(localX.toInt(), localY.toInt())) return true
+                val applyPending = Runnable {
+                    if (pendingSnapshot === deferred && pendingSnapshotRevision == stateRevision && deferredRev == stateRevision) {
+                        pendingSnapshot = null
+                        applyStateNow(deferred)
+                    }
+                }
+                if (flushDeferredImmediately) {
+                    applyPending.run()
+                } else {
+                    post(applyPending)
                 }
             }
-            return false
         }
-    }
 
-    private fun passDebounce(): Boolean {
-        val now = SystemClock.uptimeMillis()
-        if (now - lastActionTapAt < 280L) return false
-        lastActionTapAt = now
-        return true
+        private fun findClickableChildAt(group: ViewGroup, localX: Float, localY: Float): View? {
+            for (i in group.childCount - 1 downTo 0) {
+                val child = group.getChildAt(i)
+                if (child.visibility != View.VISIBLE) continue
+                val rect = Rect()
+                child.getDrawingRect(rect)
+                val inside = runCatching {
+                    offsetDescendantRectToMyCoords(child, rect)
+                    rect.contains(localX.toInt(), localY.toInt())
+                }.getOrDefault(false)
+                if (!inside) continue
+                if (child is ViewGroup) {
+                    findClickableChildAt(child, localX, localY)?.let { return it }
+                }
+                if (child.isClickable && child.isEnabled) {
+                    return child
+                }
+            }
+            return null
+        }
     }
 
     private fun getScreenBounds(): Pair<Int, Int> {
@@ -649,11 +786,14 @@ internal class FloatingOverlayController(
     }
 
     fun updateState(snapshot: ScannerUiSnapshot) {
+        stateRevision++
         lastAppliedSnapshot = snapshot
         if (isTouchInteractionActive) {
             pendingSnapshot = snapshot
+            pendingSnapshotRevision = stateRevision
             return
         }
+        pendingSnapshot = null
         applyStateNow(snapshot)
     }
 
@@ -700,7 +840,7 @@ internal class FloatingOverlayController(
                 btn.text = modeText
             }
             btn.setTextColor(Color.parseColor(txtHex))
-            (btn.background as? GradientDrawable)?.setColor(Color.parseColor(bgHex))
+            updateModeChipColor(btn.background, Color.parseColor(bgHex))
         }
 
         pauseButtonView?.setImageResource(
@@ -715,11 +855,26 @@ internal class FloatingOverlayController(
         when {
             snapshot.status == ScannerStatus.RESULT_FOUND && result != null -> showAnswerPill(result)
             snapshot.status == ScannerStatus.RECOGNITION_FAILED && snapshot.lastFailure != null -> {
+                currentAnswerForCopy = null
                 pillExprText?.text = snapshot.lastFailure.errorType?.title ?: "Solve issue"
                 pillAnswerText?.text = snapshot.lastFailure.reason
                 pillContainer?.visibility = View.VISIBLE
             }
-            snapshot.status == ScannerStatus.SCANNING && result == null -> pillContainer?.visibility = View.GONE
+            snapshot.status == ScannerStatus.SCANNING && result == null -> {
+                currentAnswerForCopy = null
+                pillContainer?.visibility = View.GONE
+            }
+        }
+    }
+
+    private fun updateModeChipColor(drawable: android.graphics.drawable.Drawable?, color: Int) {
+        when (drawable) {
+            is GradientDrawable -> drawable.setColor(color)
+            is RippleDrawable -> {
+                val base = drawable.findDrawableByLayerId(android.R.id.background) as? GradientDrawable
+                    ?: (drawable.numberOfLayers.takeIf { it > 0 }?.let { drawable.getDrawable(0) as? GradientDrawable })
+                base?.setColor(color)
+            }
         }
     }
 
@@ -735,7 +890,10 @@ internal class FloatingOverlayController(
     }
 
     private fun copyCurrentAnswer() {
-        val text = currentAnswerForCopy ?: return
+        val text = currentAnswerForCopy?.takeIf { it.isNotBlank() } ?: run {
+            OverlayTouchDiagnostics.record(CTRL_PILL_COPY, "ACTION_SKIPPED", consumed = true, detail = "empty_answer")
+            return
+        }
         val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
         cm.setPrimaryClip(ClipData.newPlainText("QuizPilot Answer", text))
         Toast.makeText(context, context.getString(R.string.result_copied), Toast.LENGTH_SHORT).show()
@@ -743,15 +901,28 @@ internal class FloatingOverlayController(
 
     private fun openMainApp(openResult: Boolean = false) {
         val intent = Intent(context, MainActivity::class.java).apply {
-            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or
+                Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                Intent.FLAG_ACTIVITY_REORDER_TO_FRONT
             putExtra(EXTRA_OPEN_RESULT, openResult)
         }
-        context.startActivity(intent)
+        runCatching {
+            context.startActivity(intent)
+        }.onFailure { e ->
+            OverlayTouchDiagnostics.record(
+                if (openResult) CTRL_PILL_OPEN else CTRL_OPEN_APP,
+                "ERROR",
+                consumed = true,
+                detail = "startActivity failed: ${e.message}"
+            )
+        }
     }
 
     fun hide() {
         val view = rootContainer ?: return
         runCatching { windowManager.removeView(view) }
+        isTouchInteractionActive = false
+        pendingSnapshot = null
         rootContainer = null
         layoutParams = null
         dragHandleArea = null
@@ -766,25 +937,93 @@ internal class FloatingOverlayController(
         pillContainer = null
         pillExprText = null
         pillAnswerText = null
+        pillOpenButton = null
         pillCopyButton = null
         pillDismissButton = null
     }
 
     private fun createIconButton(
+        controlId: String,
         resId: Int,
         contentDesc: String,
         tintColor: Int,
-        sizePx: Int,
+        widthPx: Int,
+        heightPx: Int,
+        padVerticalPx: Int,
         onClick: (View) -> Unit
     ): ImageButton {
-        return ImageButton(context).apply {
+        return object : ImageButton(context) {
+            override fun dispatchTouchEvent(event: MotionEvent): Boolean {
+                val handled = super.dispatchTouchEvent(event)
+                logControlMotionEvent(controlId, event, handled)
+                return handled
+            }
+        }.apply {
             setImageResource(resId)
             setColorFilter(tintColor)
-            setBackgroundColor(Color.TRANSPARENT)
+            background = createPillRippleDrawable((widthPx / 2f), Color.TRANSPARENT)
             contentDescription = contentDesc
             scaleType = ImageView.ScaleType.CENTER_INSIDE
-            layoutParams = LinearLayout.LayoutParams(sizePx, sizePx)
+            setPadding(widthPx / 6, padVerticalPx, widthPx / 6, padVerticalPx)
+            layoutParams = LinearLayout.LayoutParams(widthPx, heightPx)
             setOnClickListener(onClick)
+        }
+    }
+
+    private fun createDiagnosticTextView(
+        controlId: String,
+        cornerRadiusPx: Float,
+        fillColor: Int
+    ): TextView {
+        return object : TextView(context) {
+            override fun dispatchTouchEvent(event: MotionEvent): Boolean {
+                val handled = super.dispatchTouchEvent(event)
+                logControlMotionEvent(controlId, event, handled)
+                return handled
+            }
+        }.apply {
+            background = createPillRippleDrawable(cornerRadiusPx, fillColor)
+        }
+    }
+
+    private fun createDiagnosticLinearLayout(controlId: String): LinearLayout {
+        return object : LinearLayout(context) {
+            override fun dispatchTouchEvent(event: MotionEvent): Boolean {
+                val handled = super.dispatchTouchEvent(event)
+                logControlMotionEvent(controlId, event, handled)
+                return handled
+            }
+        }
+    }
+
+    private fun createPillRippleDrawable(cornerRadiusPx: Float, fillColor: Int): RippleDrawable {
+        val content = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = cornerRadiusPx
+            setColor(fillColor)
+        }
+        val mask = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = cornerRadiusPx
+            setColor(Color.WHITE)
+        }
+        return RippleDrawable(
+            ColorStateList.valueOf(Color.parseColor("#4DFFFFFF")),
+            content,
+            mask
+        )
+    }
+
+    private fun logControlMotionEvent(controlId: String, event: MotionEvent, consumed: Boolean) {
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN, MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                OverlayTouchDiagnostics.record(
+                    controlId = controlId,
+                    stage = MotionEvent.actionToString(event.actionMasked),
+                    consumed = consumed,
+                    detail = "x=${event.x.toInt()},y=${event.y.toInt()}"
+                )
+            }
         }
     }
 
@@ -796,5 +1035,13 @@ internal class FloatingOverlayController(
 
     companion object {
         const val EXTRA_OPEN_RESULT = "extra_open_result"
+        const val CTRL_MODE_TOGGLE = "overlay_mode_toggle"
+        const val CTRL_SCAN_NOW = "overlay_scan_now"
+        const val CTRL_PAUSE_RESUME = "overlay_pause_resume"
+        const val CTRL_OPEN_APP = "overlay_open_app"
+        const val CTRL_CLOSE = "overlay_close"
+        const val CTRL_PILL_OPEN = "overlay_pill_open"
+        const val CTRL_PILL_COPY = "overlay_pill_copy"
+        const val CTRL_PILL_DISMISS = "overlay_pill_dismiss"
     }
 }

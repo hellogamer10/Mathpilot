@@ -1,5 +1,6 @@
 package com.example
 
+import android.content.ClipboardManager
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Color
@@ -23,6 +24,8 @@ import com.example.scanner.FrameOcrProcessor
 import com.example.scanner.MainQuestionDetector
 import com.example.scanner.MainQuestionSelection
 import com.example.scanner.OcrBoxedText
+import com.example.scanner.OverlayTouchDiagnostics
+import com.example.scanner.OverlayTouchLogEvent
 import com.example.scanner.ScannerStatus
 import com.example.scanner.ScannerUiSnapshot
 import kotlinx.coroutines.flow.first
@@ -68,12 +71,15 @@ class OverlayAndSelectionTest {
     }
 
     @Test
-    fun `floating overlay click registration across normal tremor updateState and pill taps exceeds 90 percent`() {
+    fun `every overlay control executes 100 of 100 valid taps and isolates dragging across state updates`() {
         val context = ApplicationProvider.getApplicationContext<Context>()
         var scanClicks = 0
         var pauseClicks = 0
         var modeToggles = 0
         var closeClicks = 0
+
+        val logs = mutableListOf<OverlayTouchLogEvent>()
+        OverlayTouchDiagnostics.listener = { ev -> logs.add(ev) }
 
         val controller = FloatingOverlayController(
             context = context,
@@ -82,129 +88,303 @@ class OverlayAndSelectionTest {
             onToggleOnlineOffline = { modeToggles++ },
             onCloseOverlay = { closeClicks++ }
         )
-        val (root, _) = controller.buildOverlayViewTree()
+        val (root, params) = controller.buildOverlayViewTree()
         val hostParent = composeTestRule.activity.findViewById<ViewGroup>(android.R.id.content)
         val lp = FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.WRAP_CONTENT,
             FrameLayout.LayoutParams.WRAP_CONTENT
         )
+
+        fun relayoutOverlay() {
+            composeTestRule.runOnUiThread {
+                root.measure(
+                    View.MeasureSpec.makeMeasureSpec(1080, View.MeasureSpec.AT_MOST),
+                    View.MeasureSpec.makeMeasureSpec(1920, View.MeasureSpec.AT_MOST)
+                )
+                root.layout(0, 0, root.measuredWidth, root.measuredHeight)
+            }
+            shadowOf(Looper.getMainLooper()).idle()
+        }
+
         composeTestRule.runOnUiThread {
             hostParent.addView(root, lp)
-            root.measure(
-                View.MeasureSpec.makeMeasureSpec(1080, View.MeasureSpec.AT_MOST),
-                View.MeasureSpec.makeMeasureSpec(1920, View.MeasureSpec.AT_MOST)
-            )
-            root.layout(0, 0, root.measuredWidth.coerceAtLeast(600), root.measuredHeight.coerceAtLeast(220))
         }
-        shadowOf(Looper.getMainLooper()).idle()
+        relayoutOverlay()
 
         try {
             val touchSlop = ViewConfiguration.get(context).scaledTouchSlop.coerceAtLeast(8)
-            var attempts = 0
-            var registered = 0
+            var syntheticTime = SystemClock.uptimeMillis()
 
-            fun dispatchTapOnView(target: View, jitterPx: Float = 0f, updateDuringTouch: Boolean = false) {
+            fun dispatchTapOnView(target: View, index: Int, updateDuringTouch: Boolean = false) {
                 val rect = Rect()
                 target.getDrawingRect(rect)
                 root.offsetDescendantRectToMyCoords(target, rect)
-                val cx = rect.exactCenterX()
-                val cy = rect.exactCenterY()
-                val t0 = SystemClock.uptimeMillis()
+                // Sweep across center and upper/lower/inner hitbox edges of the 48dp button
+                val offsetX = when (index % 3) {
+                    0 -> 0f
+                    1 -> -(rect.width() * 0.25f)
+                    else -> (rect.width() * 0.25f)
+                }
+                val offsetY = when (index % 5) {
+                    0 -> 0f
+                    1 -> -(rect.height() * 0.35f)
+                    2 -> (rect.height() * 0.35f)
+                    3 -> -(rect.height() * 0.2f)
+                    else -> (rect.height() * 0.2f)
+                }
+                val tapX = (rect.exactCenterX() + offsetX).coerceIn(rect.left + 2f, rect.right - 2f)
+                val tapY = (rect.exactCenterY() + offsetY).coerceIn(rect.top + 2f, rect.bottom - 2f)
 
-                val down = MotionEvent.obtain(t0, t0, MotionEvent.ACTION_DOWN, cx, cy, 0)
+                syntheticTime += 15L
+                val down = MotionEvent.obtain(syntheticTime, syntheticTime, MotionEvent.ACTION_DOWN, tapX, tapY, 0)
                 root.dispatchTouchEvent(down)
                 down.recycle()
 
                 if (updateDuringTouch) {
                     controller.updateState(
                         ScannerUiSnapshot(
-                            status = ScannerStatus.SOLVING,
-                            offlineOnlyMode = false,
+                            status = ScannerStatus.SCANNING,
+                            lastSelectedAnswer = "B9",
+                            offlineOnlyMode = (index % 2 == 1),
                             isInternetConnected = true
                         )
                     )
                 }
 
-                if (jitterPx > 0f) {
-                    val move = MotionEvent.obtain(t0, t0 + 25, MotionEvent.ACTION_MOVE, cx + jitterPx, cy + jitterPx * 0.5f, 0)
+                // Include realistic micro-tremor jitter (up to ~1.2x touchSlop, well below 2.5x drag threshold)
+                val jitterX = if (index % 2 == 0) touchSlop * 0.8f else 0f
+                val jitterY = if (index % 4 == 0) touchSlop * 0.6f else 0f
+                if (jitterX != 0f || jitterY != 0f) {
+                    val move = MotionEvent.obtain(
+                        syntheticTime,
+                        syntheticTime + 8L,
+                        MotionEvent.ACTION_MOVE,
+                        tapX + jitterX,
+                        tapY + jitterY,
+                        0
+                    )
                     root.dispatchTouchEvent(move)
                     move.recycle()
                 }
 
-                val up = MotionEvent.obtain(t0, t0 + 50, MotionEvent.ACTION_UP, cx + jitterPx, cy, 0)
+                val up = MotionEvent.obtain(
+                    syntheticTime,
+                    syntheticTime + 12L,
+                    MotionEvent.ACTION_UP,
+                    tapX + jitterX,
+                    tapY + jitterY,
+                    0
+                )
                 root.dispatchTouchEvent(up)
                 up.recycle()
                 shadowOf(Looper.getMainLooper()).idle()
             }
 
+            fun dispatchDragGesture(startX: Float, startY: Float, deltaX: Float, deltaY: Float) {
+                syntheticTime += 20L
+                val down = MotionEvent.obtain(syntheticTime, syntheticTime, MotionEvent.ACTION_DOWN, startX, startY, 0)
+                root.dispatchTouchEvent(down)
+                down.recycle()
+
+                val steps = 4
+                for (s in 1..steps) {
+                    val frac = s.toFloat() / steps.toFloat()
+                    val move = MotionEvent.obtain(
+                        syntheticTime,
+                        syntheticTime + s * 10L,
+                        MotionEvent.ACTION_MOVE,
+                        startX + deltaX * frac,
+                        startY + deltaY * frac,
+                        0
+                    )
+                    root.dispatchTouchEvent(move)
+                    move.recycle()
+                }
+
+                val up = MotionEvent.obtain(
+                    syntheticTime,
+                    syntheticTime + 55L,
+                    MotionEvent.ACTION_UP,
+                    startX + deltaX,
+                    startY + deltaY,
+                    0
+                )
+                root.dispatchTouchEvent(up)
+                up.recycle()
+                shadowOf(Looper.getMainLooper()).idle()
+            }
+
+            val modeBtn = controller.modeToggleButton!!
             val scanBtn = controller.scanButtonView!!
             val pauseBtn = controller.pauseButtonView!!
-            val modeBtn = controller.modeToggleButton!!
+            val openBtn = controller.openButtonView!!
             val closeBtn = controller.closeButtonView!!
 
-            // Advance SystemClock.uptimeMillis past debounce window (280ms) cleanly between user taps
-            for (i in 1..5) {
-                ShadowSystemClock.advanceBy(Duration.ofMillis(350))
-                shadowOf(Looper.getMainLooper()).idle()
-                val prev = scanClicks
-                attempts++
-                dispatchTapOnView(scanBtn, jitterPx = (touchSlop * 1.1f), updateDuringTouch = (i % 2 == 0))
-                if (scanClicks == prev + 1) registered++
+            // 1) 100 taps on Mode Toggle (rapid, with mid-touch status updates including "Tap: B9")
+            for (i in 0 until 100) {
+                dispatchTapOnView(modeBtn, i, updateDuringTouch = (i % 5 == 0))
             }
+            assertEquals("overlay_mode_toggle must execute 100/100 taps", 100, modeToggles)
 
-            for (i in 1..5) {
-                ShadowSystemClock.advanceBy(Duration.ofMillis(350))
-                shadowOf(Looper.getMainLooper()).idle()
-                val prev = pauseClicks
-                attempts++
-                dispatchTapOnView(pauseBtn, jitterPx = 2f)
-                if (pauseClicks == prev + 1) registered++
-            }
-
-            for (i in 1..5) {
-                ShadowSystemClock.advanceBy(Duration.ofMillis(350))
-                shadowOf(Looper.getMainLooper()).idle()
-                val prev = modeToggles
-                attempts++
-                dispatchTapOnView(modeBtn, jitterPx = (touchSlop * 1.2f), updateDuringTouch = true)
-                if (modeToggles == prev + 1) registered++
-            }
-
-            for (i in 1..5) {
-                ShadowSystemClock.advanceBy(Duration.ofMillis(350))
-                shadowOf(Looper.getMainLooper()).idle()
-                val prev = closeClicks
-                attempts++
-                dispatchTapOnView(closeBtn)
-                if (closeClicks == prev + 1) registered++
-            }
-
-            // Verify compact answer pill dismiss tap registration with real result visible
-            val mathSol = MathEngine.solve("5 * 12") as MathSolveResult.Success
-            controller.updateState(
-                ScannerUiSnapshot(
-                    status = ScannerStatus.RESULT_FOUND,
-                    latestResult = mathSol,
-                    offlineOnlyMode = false,
-                    isInternetConnected = true
-                )
+            // 2) 100 taps on Scan Now across edges and status label transitions ("Tap: B9", "Recognising", "Ready")
+            val labelsToCycle = listOf(
+                ScannerUiSnapshot(status = ScannerStatus.SCANNING, lastSelectedAnswer = "B9"),
+                ScannerUiSnapshot(status = ScannerStatus.RECOGNISING),
+                ScannerUiSnapshot(status = ScannerStatus.READY)
             )
-            composeTestRule.runOnUiThread {
-                root.measure(
-                    View.MeasureSpec.makeMeasureSpec(1080, View.MeasureSpec.AT_MOST),
-                    View.MeasureSpec.makeMeasureSpec(1920, View.MeasureSpec.AT_MOST)
-                )
-                root.layout(0, 0, root.measuredWidth.coerceAtLeast(600), root.measuredHeight.coerceAtLeast(240))
+            for (i in 0 until 100) {
+                if (i % 20 == 0) {
+                    controller.updateState(labelsToCycle[(i / 20) % labelsToCycle.size])
+                    relayoutOverlay()
+                }
+                dispatchTapOnView(scanBtn, i, updateDuringTouch = (i % 7 == 0))
             }
-            ShadowSystemClock.advanceBy(Duration.ofMillis(350))
-            shadowOf(Looper.getMainLooper()).idle()
-            attempts++
-            dispatchTapOnView(controller.pillDismissButton!!, jitterPx = 3f)
-            if ((controller.pillDismissButton?.parent as? View)?.visibility == View.GONE) registered++
+            assertEquals("overlay_scan_now must execute 100/100 taps", 100, scanClicks)
 
-            val successRatePct = (registered * 100.0) / attempts
-            assertTrue("Expected overlay click registration >= 90%, got $successRatePct% ($registered/$attempts)", successRatePct >= 90.0)
-            assertEquals(5, modeToggles)
+            // 3) 100 taps on Pause / Resume
+            for (i in 0 until 100) {
+                dispatchTapOnView(pauseBtn, i)
+            }
+            assertEquals("overlay_pause_resume must execute 100/100 taps", 100, pauseClicks)
+
+            // 4) 100 taps on Open App (verify launched intents + ACTION_STARTED diagnostics)
+            val appShadow = shadowOf(composeTestRule.activity.application)
+            while (appShadow.nextStartedActivity != null) { /* drain prior intents */ }
+            for (i in 0 until 100) {
+                dispatchTapOnView(openBtn, i)
+            }
+            var openAppIntents = 0
+            while (true) {
+                val intent = appShadow.nextStartedActivity ?: break
+                if (!intent.getBooleanExtra(FloatingOverlayController.EXTRA_OPEN_RESULT, false)) {
+                    openAppIntents++
+                }
+            }
+            assertEquals("overlay_open_app must launch 100/100 activities", 100, openAppIntents)
+
+            // 5) 100 taps on Close Overlay
+            for (i in 0 until 100) {
+                dispatchTapOnView(closeBtn, i)
+            }
+            val closeLogs = logs.filter { it.controlId == FloatingOverlayController.CTRL_CLOSE }
+            val closeRectDbg = Rect().also { closeBtn.getDrawingRect(it); root.offsetDescendantRectToMyCoords(closeBtn, it) }
+            val barRectDbg = Rect().also { (closeBtn.parent as View).getDrawingRect(it); root.offsetDescendantRectToMyCoords(closeBtn.parent as View, it) }
+            assertEquals(
+                "overlay_close must execute 100/100 taps (closeRect=$closeRectDbg barRect=$barRectDbg rootW=${root.width} down=${closeLogs.count { it.stage == "ACTION_DOWN" }} up=${closeLogs.count { it.stage == "ACTION_UP" }} cancel=${closeLogs.count { it.stage == "ACTION_CANCEL" }} cb=${closeLogs.count { it.stage == "CLICK_CALLBACK" }} skip=${closeLogs.count { it.stage == "ACTION_SKIPPED" }})",
+                100,
+                closeClicks
+            )
+
+            // Show real Answer Pill and verify all 3 pill controls x 100 taps each
+            val mathSol = MathEngine.solve("5 * 12") as MathSolveResult.Success
+            val resultSnap = ScannerUiSnapshot(
+                status = ScannerStatus.RESULT_FOUND,
+                latestResult = mathSol,
+                offlineOnlyMode = false,
+                isInternetConnected = true
+            )
+            controller.updateState(resultSnap)
+            relayoutOverlay()
+
+            val pillOpenBtn = controller.pillOpenButton!!
+            val pillCopyBtn = controller.pillCopyButton!!
+            val pillDismissBtn = controller.pillDismissButton!!
+
+            // 6) 100 taps on Pill Open Result
+            while (appShadow.nextStartedActivity != null) { /* drain */ }
+            for (i in 0 until 100) {
+                dispatchTapOnView(pillOpenBtn, i)
+            }
+            var pillOpenIntents = 0
+            while (true) {
+                val intent = appShadow.nextStartedActivity ?: break
+                if (intent.getBooleanExtra(FloatingOverlayController.EXTRA_OPEN_RESULT, false)) {
+                    pillOpenIntents++
+                }
+            }
+            assertEquals("overlay_pill_open must launch 100/100 result intents", 100, pillOpenIntents)
+
+            // 7) 100 taps on Pill Copy (verify ClipboardManager actually updates!)
+            val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            for (i in 0 until 100) {
+                clipboard.setPrimaryClip(android.content.ClipData.newPlainText("clear", "stale"))
+                dispatchTapOnView(pillCopyBtn, i)
+                assertEquals("60", clipboard.primaryClip?.getItemAt(0)?.text?.toString())
+            }
+            assertEquals(
+                100,
+                logs.count { it.controlId == FloatingOverlayController.CTRL_PILL_COPY && it.stage == "ACTION_STARTED" }
+            )
+
+            // 8) 100 taps on Pill Dismiss
+            var pillDismissedCount = 0
+            for (i in 0 until 100) {
+                controller.updateState(resultSnap)
+                relayoutOverlay()
+                dispatchTapOnView(pillDismissBtn, i)
+                if ((pillDismissBtn.parent as? View)?.visibility == View.GONE) {
+                    pillDismissedCount++
+                }
+            }
+            assertEquals("overlay_pill_dismiss must hide pill 100/100 times", 100, pillDismissedCount)
+
+            // Verify diagnostic logs captured DOWN, UP, CLICK_CALLBACK, ACTION_STARTED >= 100 for every control
+            val allControls = listOf(
+                FloatingOverlayController.CTRL_MODE_TOGGLE,
+                FloatingOverlayController.CTRL_SCAN_NOW,
+                FloatingOverlayController.CTRL_PAUSE_RESUME,
+                FloatingOverlayController.CTRL_OPEN_APP,
+                FloatingOverlayController.CTRL_CLOSE,
+                FloatingOverlayController.CTRL_PILL_OPEN,
+                FloatingOverlayController.CTRL_PILL_COPY,
+                FloatingOverlayController.CTRL_PILL_DISMISS
+            )
+            for (ctrl in allControls) {
+                assertEquals("Expected 100 ACTION_DOWN on $ctrl", 100, logs.count { it.controlId == ctrl && it.stage == "ACTION_DOWN" && it.consumed })
+                assertEquals("Expected 100 ACTION_UP on $ctrl", 100, logs.count { it.controlId == ctrl && it.stage == "ACTION_UP" && it.consumed })
+                assertEquals("Expected 100 CLICK_CALLBACK on $ctrl", 100, logs.count { it.controlId == ctrl && it.stage == "CLICK_CALLBACK" })
+                assertEquals("Expected 100 ACTION_STARTED on $ctrl", 100, logs.count { it.controlId == ctrl && it.stage == "ACTION_STARTED" })
+            }
+
+            // 9) Dragging must move overlay and trigger ZERO accidental button clicks!
+            params.x = 0
+            params.y = 40
+            val prevX = params.x
+            val prevY = params.y
+            dispatchDragGesture(startX = 25f, startY = 25f, deltaX = 110f, deltaY = 85f)
+            assertTrue("Expected overlay y to move during handle drag ($prevY -> ${params.y})", params.y > prevY)
+            if (root.width < context.resources.displayMetrics.widthPixels) {
+                assertTrue("Expected overlay x to move during handle drag ($prevX -> ${params.x})", params.x > prevX)
+            }
+
+            // Drag starting directly on Scan Now > threshold must cancel click and trigger 0 scans
+            val scanRect = Rect()
+            scanBtn.getDrawingRect(scanRect)
+            root.offsetDescendantRectToMyCoords(scanBtn, scanRect)
+            val yBeforeBtnDrag = params.y
+            dispatchDragGesture(
+                startX = scanRect.exactCenterX(),
+                startY = scanRect.exactCenterY(),
+                deltaX = touchSlop * 4.0f,
+                deltaY = touchSlop * 4.0f
+            )
+            assertTrue("Expected overlay y to move when dragging past slop ($yBeforeBtnDrag -> ${params.y})", params.y > yBeforeBtnDrag)
+            assertEquals("Dragging from button must trigger ZERO accidental clicks", 100, scanClicks)
+            assertTrue(
+                "Expected ACTION_CANCEL logged on scanBtn when drag steals touch",
+                logs.any { it.controlId == FloatingOverlayController.CTRL_SCAN_NOW && it.stage == "ACTION_CANCEL" }
+            )
+
+            // 10) After repositioning via drag, taps on every bar control still work!
+            dispatchTapOnView(scanBtn, 0)
+            dispatchTapOnView(modeBtn, 0)
+            dispatchTapOnView(pauseBtn, 0)
+            dispatchTapOnView(openBtn, 0)
+            dispatchTapOnView(closeBtn, 0)
+            assertEquals(101, scanClicks)
+            assertEquals(101, modeToggles)
+            assertEquals(101, pauseClicks)
+            assertEquals(101, closeClicks)
 
             // Verify synchronized overlay badge transitions
             controller.updateState(ScannerUiSnapshot(status = ScannerStatus.READY, offlineOnlyMode = true, isInternetConnected = false))
@@ -216,6 +396,7 @@ class OverlayAndSelectionTest {
             controller.updateState(ScannerUiSnapshot(status = ScannerStatus.READY, offlineOnlyMode = false, isInternetConnected = true))
             assertEquals("Online", modeBtn.text.toString())
         } finally {
+            OverlayTouchDiagnostics.listener = null
             composeTestRule.runOnUiThread { hostParent.removeView(root) }
         }
     }

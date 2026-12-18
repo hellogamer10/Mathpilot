@@ -782,6 +782,7 @@ class ScreenCaptureService : Service() {
             .setSmallIcon(android.R.drawable.ic_menu_search)
             .setContentTitle(getString(R.string.fgs_notif_title))
             .setContentText(contentText)
+            .setPriority(NotificationCompat.PRIORITY_LOW)
             .setOngoing(true)
             .setSilent(true)
             .setContentIntent(openIntent)

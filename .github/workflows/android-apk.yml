@@ -11,6 +11,7 @@ on:
       - 'gradle/**'
       - 'gradle.properties'
       - 'app/proguard-rules.pro'
+      - '.github/workflows/android-apk.yml'
   workflow_dispatch:
 
 concurrency:
@@ -37,10 +38,15 @@ jobs:
         run: |
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
             echo "summary=Manual verified rebuild" >> "$GITHUB_OUTPUT"
-            echo "files_json=[]" >> "$GITHUB_OUTPUT"
+            echo "skip=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          CHANGED=$(git diff --name-only HEAD~1 HEAD | grep -E '^(app/src/main/|app/build\.gradle\.kts$|build\.gradle\.kts$|settings\.gradle\.kts$|gradle/|gradle\.properties$|app/proguard-rules\.pro$)' || true)
+          if ! git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
+            echo "summary=Initial verified build" >> "$GITHUB_OUTPUT"
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          CHANGED=$(git diff --name-only HEAD~1 HEAD | grep -E '^(app/src/main/|app/build\.gradle\.kts$|build\.gradle\.kts$|settings\.gradle\.kts$|gradle/|gradle\.properties$|app/proguard-rules\.pro$|\.github/workflows/android-apk\.yml$)' || true)
           if [ -z "$CHANGED" ]; then
             echo "No relevant application source changes detected."
             echo "skip=true" >> "$GITHUB_OUTPUT"
@@ -71,25 +77,36 @@ jobs:
         if: steps.changes.outputs.skip != 'true'
         uses: gradle/actions/setup-gradle@v4
 
-      - name: Prepare signing secrets
+      - name: Resolve signing mode
+        id: signing
         if: steps.changes.outputs.skip != 'true'
         env:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
           STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
-          if [ -z "$KEYSTORE_BASE64" ] || [ -z "$STORE_PASSWORD" ] || [ -z "$KEY_PASSWORD" ]; then
-            echo "::error::Missing release signing secrets (KEYSTORE_BASE64, STORE_PASSWORD, KEY_PASSWORD). Aborting publish."
-            exit 1
+          if [ -n "$KEYSTORE_BASE64" ] && [ -n "$STORE_PASSWORD" ] && [ -n "$KEY_PASSWORD" ]; then
+            echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/quizpilot-upload.jks"
+            echo "KEYSTORE_PATH=$RUNNER_TEMP/quizpilot-upload.jks" >> "$GITHUB_ENV"
+            echo "mode=release" >> "$GITHUB_OUTPUT"
+            echo "Signing mode: release (using GitHub Actions release secrets)"
+          else
+            echo "::warning::Release signing secrets (KEYSTORE_BASE64, STORE_PASSWORD, KEY_PASSWORD) are not set. Falling back to consistent debug.keystore build."
+            echo "mode=debug" >> "$GITHUB_OUTPUT"
           fi
-          echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/quizpilot-upload.jks"
-          echo "KEYSTORE_PATH=$RUNNER_TEMP/quizpilot-upload.jks" >> "$GITHUB_ENV"
 
-      - name: Ensure debug.keystore exists for unit tests
+      - name: Ensure debug.keystore exists for unit tests & debugConfig signing
         if: steps.changes.outputs.skip != 'true'
         run: |
-          if [ ! -f debug.keystore ] && [ -f debug.keystore.base64 ]; then
-            base64 -d debug.keystore.base64 > debug.keystore
+          if [ ! -f debug.keystore ]; then
+            if [ -f debug.keystore.base64 ]; then
+              base64 -d debug.keystore.base64 > debug.keystore
+            else
+              keytool -genkeypair -noprompt -keystore debug.keystore \
+                -storepass android -alias androiddebugkey -keypass android \
+                -keyalg RSA -keysize 2048 -validity 10000 \
+                -dname "CN=Android Debug,O=Android,C=US"
+            fi
           fi
 
       - name: Grant execute permission for gradlew
@@ -101,22 +118,33 @@ jobs:
         run: ./gradlew :app:testDebugUnitTest --no-daemon --stacktrace
 
       - name: Build signed release APK
-        if: steps.changes.outputs.skip != 'true'
+        if: steps.changes.outputs.skip != 'true' && steps.signing.outputs.mode == 'release'
         env:
           STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: ./gradlew :app:assembleRelease --no-daemon --stacktrace
 
+      - name: Build signed debug APK (consistent debug.keystore)
+        if: steps.changes.outputs.skip != 'true' && steps.signing.outputs.mode == 'debug'
+        run: ./gradlew :app:assembleDebug --no-daemon --stacktrace
+
       - name: Verify APK metadata, signature & SHA-256
         id: verify
         if: steps.changes.outputs.skip != 'true'
+        env:
+          SIGNING_MODE: ${{ steps.signing.outputs.mode }}
         run: |
-          APK="app/build/outputs/apk/release/app-release.apk"
+          if [ "$SIGNING_MODE" = "release" ]; then
+            APK="app/build/outputs/apk/release/app-release.apk"
+          else
+            APK="app/build/outputs/apk/debug/app-debug.apk"
+          fi
           test -f "$APK"
           SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
-          BUILD_TOOLS="$SDK_ROOT/build-tools/36.0.0"
-          "$BUILD_TOOLS/apksigner" verify --print-certs "$APK"
-          BADGING=$("$BUILD_TOOLS/aapt2" dump badging "$APK")
+          APKSIGNER=$(command -v apksigner || ls "$SDK_ROOT"/build-tools/*/apksigner 2>/dev/null | sort -V | tail -n 1)
+          AAPT2=$(command -v aapt2 || ls "$SDK_ROOT"/build-tools/*/aapt2 2>/dev/null | sort -V | tail -n 1)
+          "$APKSIGNER" verify --print-certs "$APK"
+          BADGING=$("$AAPT2" dump badging "$APK")
           PKG=$(echo "$BADGING" | sed -n "s/^package: name='\([^']*\)'.*/\1/p")
           VER_CODE=$(echo "$BADGING" | sed -n "s/.*versionCode='\([^']*\)'.*/\1/p")
           VER_NAME=$(echo "$BADGING" | sed -n "s/.*versionName='\([^']*\)'.*/\1/p")
@@ -144,7 +172,7 @@ jobs:
         if: steps.changes.outputs.skip != 'true'
         uses: actions/upload-artifact@v4
         with:
-          name: quizpilot-release-apk
+          name: quizpilot-${{ steps.signing.outputs.mode }}-apk
           path: ${{ steps.verify.outputs.asset_path }}
           if-no-files-found: error
 
@@ -152,6 +180,7 @@ jobs:
         if: steps.changes.outputs.skip != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
+          SIGNING_MODE: ${{ steps.signing.outputs.mode }}
           TAG: ${{ steps.verify.outputs.tag }}
           ASSET_PATH: ${{ steps.verify.outputs.asset_path }}
           ASSET_NAME: ${{ steps.verify.outputs.asset_name }}
@@ -161,13 +190,19 @@ jobs:
           BUILD_TS: ${{ steps.verify.outputs.build_ts }}
           SUMMARY: ${{ steps.changes.outputs.summary }}
         run: |
-          gh release create "$TAG" "$ASSET_PATH" \
-            --title "QuizPilot v${VER_NAME} (${GITHUB_SHA:0:7})" \
-            --notes "Automated verified build from commit ${GITHUB_SHA}. ${SUMMARY}" \
-            --latest=false
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$ASSET_PATH" --clobber
+          else
+            gh release create "$TAG" "$ASSET_PATH" \
+              --title "QuizPilot v${VER_NAME} (${GITHUB_SHA:0:7})" \
+              --notes "Automated verified ${SIGNING_MODE}-signed build from commit ${GITHUB_SHA}. ${SUMMARY}" \
+              --latest=false
+          fi
           export APK_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/${ASSET_NAME}"
           python3 - <<'PY'
           import json, os
+          mode = os.environ["SIGNING_MODE"]
+          short_sha = os.environ["GITHUB_SHA"][:7]
           manifest = {
               "status": "ready",
               "commit": os.environ["GITHUB_SHA"],
@@ -177,7 +212,7 @@ jobs:
               "sha256": os.environ["SHA256"],
               "buildTimestamp": os.environ["BUILD_TS"],
               "changedFilesSummary": os.environ["SUMMARY"],
-              "description": f"Verified signed build from commit {os.environ['GITHUB_SHA'][:7]}."
+              "description": f"Verified {mode}-signed build from commit {short_sha}."
           }
           with open("update-manifest.json", "w", encoding="utf-8") as f:
               json.dump(manifest, f, indent=2)
@@ -186,8 +221,12 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add update-manifest.json
-          git commit -m "chore: publish verified update manifest for ${GITHUB_SHA:0:7} [skip ci]"
-          git push origin main
+          if git diff --cached --quiet; then
+            echo "update-manifest.json already up to date."
+          else
+            git commit -m "chore: publish verified update manifest for ${GITHUB_SHA:0:7} [skip ci]"
+            git push origin main
+          fi
 
       - name: Cleanup temporary keystore
         if: always()

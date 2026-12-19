@@ -60,7 +60,10 @@ class AppUpdateManager(
             lastCleanupSummary = store.lastCleanupSummary,
             hasInstallPermission = canRequestPackageInstalls(),
             githubBuildStatus = store.lastGithubBuildStatus,
-            promptDecisionReason = store.lastPromptDecisionReason
+            promptDecisionReason = store.lastPromptDecisionReason,
+            installedCertSha256 = ApkVerifier.formatCertsForDisplay(
+                runCatching { inspector.getInstalledSigningCertSha256Set() }.getOrDefault(emptySet())
+            )
         )
     )
     val uiState: StateFlow<UpdateUiState> = _uiState.asStateFlow()
@@ -296,6 +299,33 @@ class AppUpdateManager(
             else -> manifestResult.artifactFormat.uppercase()
         }
 
+        val installedCertSet = runCatching {
+            ApkVerifier.normalizeSet(
+                inspector.getInstalledSigningCertSha256Set() + inspector.getInstalledSigningHistorySha256Set()
+            )
+        }.getOrDefault(emptySet())
+        val installedCertDisplay = ApkVerifier.formatCertsForDisplay(
+            runCatching { inspector.getInstalledSigningCertSha256Set() }.getOrDefault(emptySet())
+        )
+        val manifestCertNorm = ApkVerifier.normalizeHex(manifestResult.signingCertificate)
+        val expectedCertDisplay = manifestCertNorm.ifBlank { installedCertDisplay }
+        val preCheckCertMatch: Boolean? = if (manifestCertNorm.isNotBlank() && installedCertSet.isNotEmpty() && SourceChangeFilter.isValidSha256Hex(manifestCertNorm)) {
+            ApkVerifier.matchesAnyConstantTime(manifestCertNorm, installedCertSet)
+        } else {
+            null
+        }
+        val signingStatusText = when {
+            preCheckCertMatch == false -> "WARNING: Manifest cert mismatches installed app"
+            preCheckCertMatch == true -> "Manifest cert matches installed app (APK pending)"
+            manifestCertNorm.isNotBlank() -> "Manifest cert pinned (APK pending)"
+            else -> "Verified against installed app on download"
+        }
+        val preCheckFailureText = if (preCheckCertMatch == false) {
+            "Published update cert (${ApkVerifier.shortFingerprint(manifestCertNorm)}) differs from installed app (${ApkVerifier.shortFingerprint(installedCertSet.first())}). Android requires matching signing keys to update without uninstalling."
+        } else {
+            ""
+        }
+
         val next = _uiState.value.copy(
             isChecking = false,
             buildStatus = evaluation.buildStatus,
@@ -315,10 +345,14 @@ class AppUpdateManager(
             apkAvailable = apkDeclaredAvailable,
             availableVersionCode = if (manifestResult.versionCode > 0) manifestResult.versionCode else null,
             checksumVerificationStatus = if (evaluation.manifestChecksumValid) "Manifest checksum valid (download pending)" else "Invalid / missing",
-            signingVerificationStatus = if (manifestResult.signingCertificate.isNotBlank()) "Manifest cert pinned (APK pending)" else "Verified against installed app on download",
+            signingVerificationStatus = signingStatusText,
             promptDecisionReason = finalPromptReason,
             buildErrorDetail = actionsRun?.errorSummary.orEmpty(),
-            buildRunUrl = actionsRun?.htmlUrl.orEmpty()
+            buildRunUrl = actionsRun?.htmlUrl.orEmpty(),
+            installedCertSha256 = installedCertDisplay,
+            expectedCertSha256 = expectedCertDisplay,
+            certificateMatches = preCheckCertMatch,
+            verificationFailureReason = preCheckFailureText
         )
         _uiState.value = next
         next
@@ -581,11 +615,14 @@ class AppUpdateManager(
             is DownloadOutcome.Success -> dlOutcome.file
         }
 
+        var apkWasExtracted = !isZip
         val apkToVerify: File = if (isZip) {
             // Verify ZIP SHA-256 before extracting anything
             _uiState.value = _uiState.value.copy(
                 buildStatus = UpdateBuildStatus.VERIFYING,
-                downloadState = UpdateDownloadState.Verifying
+                downloadState = UpdateDownloadState.Verifying,
+                apkExtracted = false,
+                verificationFailureReason = ""
             )
             val zipChecksumFailure = ApkVerifier.verifyZipChecksum(downloadedFile, manifest.zipSha256)
             if (zipChecksumFailure != null) {
@@ -595,7 +632,9 @@ class AppUpdateManager(
                     buildStatus = UpdateBuildStatus.ERROR,
                     downloadState = fail,
                     checksumVerificationStatus = "FAILED (${zipChecksumFailure.errorCode})",
-                    promptDecisionReason = zipChecksumFailure.reason
+                    promptDecisionReason = zipChecksumFailure.reason,
+                    apkExtracted = false,
+                    verificationFailureReason = zipChecksumFailure.reason
                 )
                 return@withContext fail
             }
@@ -619,11 +658,16 @@ class AppUpdateManager(
                         buildStatus = UpdateBuildStatus.ERROR,
                         downloadState = fail,
                         checksumVerificationStatus = "ZIP verified; extraction FAILED (${extractResult.errorCode})",
-                        promptDecisionReason = extractResult.reason
+                        promptDecisionReason = extractResult.reason,
+                        apkExtracted = false,
+                        verificationFailureReason = extractResult.reason
                     )
                     return@withContext fail
                 }
-                is SafeExtractResult.Success -> extractResult.apkFile
+                is SafeExtractResult.Success -> {
+                    apkWasExtracted = true
+                    extractResult.apkFile
+                }
             }
         } else {
             downloadedFile
@@ -632,14 +676,17 @@ class AppUpdateManager(
         // Verify extracted (or legacy direct) APK checksum, manifest validity, package ID, versionCode, signing cert
         _uiState.value = _uiState.value.copy(
             buildStatus = UpdateBuildStatus.VERIFYING,
-            downloadState = UpdateDownloadState.Verifying
+            downloadState = UpdateDownloadState.Verifying,
+            apkExtracted = apkWasExtracted,
+            verificationFailureReason = ""
         )
         val verification = ApkVerifier.verifyDownloadedApk(
             apkFile = apkToVerify,
             manifest = manifest,
             installedVersionCode = installedVersionCode.toLong(),
             expectedPackageName = context.packageName,
-            inspector = inspector
+            inspector = inspector,
+            apkExtracted = apkWasExtracted
         )
 
         when (verification) {
@@ -651,19 +698,29 @@ class AppUpdateManager(
                     SafeZipExtractor.clearDirectory(UpdateDownloader.extractedDir(context.filesDir))
                 }
                 val isSigFailure = verification.errorCode.contains("SIGNATURE") || verification.errorCode.contains("CERT")
+                val diag = verification.diagnostics
                 val fail = UpdateDownloadState.Failed(verification.reason, isInterrupted = false)
                 _uiState.value = _uiState.value.copy(
                     buildStatus = UpdateBuildStatus.ERROR,
                     downloadState = fail,
                     checksumVerificationStatus = if (isSigFailure) "Passed" else "FAILED (${verification.errorCode})",
                     signingVerificationStatus = if (isSigFailure) "FAILED (${verification.errorCode})" else _uiState.value.signingVerificationStatus,
-                    promptDecisionReason = verification.reason
+                    promptDecisionReason = verification.reason,
+                    installedCertSha256 = diag.installedCertSha256.ifBlank { _uiState.value.installedCertSha256 },
+                    updateCertSha256 = diag.updateCertSha256,
+                    expectedCertSha256 = diag.expectedCertSha256.ifBlank { _uiState.value.expectedCertSha256 },
+                    apkExtracted = diag.apkExtracted,
+                    packageIdsMatch = diag.packageIdsMatch,
+                    certificateMatches = diag.certificateMatches,
+                    signatureSchemesDetected = diag.signatureSchemesDetected,
+                    verificationFailureReason = diag.failureReason.ifBlank { verification.reason }
                 )
                 fail
             }
             is ApkVerificationResult.Valid -> {
                 store.pendingTargetVersionCode = manifest.versionCode
                 store.pendingTargetCommit = manifest.commit
+                val diag = verification.diagnostics
                 val state = if (canRequestPackageInstalls()) {
                     UpdateDownloadState.ReadyToInstall(apkToVerify.absolutePath, manifest.versionName)
                 } else {
@@ -678,7 +735,15 @@ class AppUpdateManager(
                     hasInstallPermission = canRequestPackageInstalls(),
                     checksumVerificationStatus = if (isZip) "Verified (ZIP + APK SHA-256)" else "Verified (APK SHA-256)",
                     signingVerificationStatus = "Verified (matches installed app)",
-                    apkAvailable = true
+                    apkAvailable = true,
+                    installedCertSha256 = diag.installedCertSha256.ifBlank { _uiState.value.installedCertSha256 },
+                    updateCertSha256 = diag.updateCertSha256,
+                    expectedCertSha256 = diag.expectedCertSha256.ifBlank { _uiState.value.expectedCertSha256 },
+                    apkExtracted = diag.apkExtracted,
+                    packageIdsMatch = diag.packageIdsMatch,
+                    certificateMatches = diag.certificateMatches,
+                    signatureSchemesDetected = diag.signatureSchemesDetected,
+                    verificationFailureReason = ""
                 )
                 state
             }

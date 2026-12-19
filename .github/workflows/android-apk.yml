@@ -13,6 +13,13 @@ on:
       - 'app/proguard-rules.pro'
       - '.github/workflows/android-apk.yml'
   workflow_dispatch:
+    inputs:
+      allow_signing_change:
+        description: 'Allow publishing an APK signed with a different certificate than the previous manifest'
+        required: false
+        default: 'false'
+        type: choice
+        options: ['false', 'true']
 
 concurrency:
   group: quizpilot-release-pipeline
@@ -145,17 +152,24 @@ jobs:
             echo "Signing mode: debug (using consistent repository debug.keystore so updates install cleanly over existing builds)"
           fi
 
-      - name: Ensure debug.keystore exists for unit tests & debugConfig signing
+      - name: Restore persistent debug.keystore (never generate ephemeral key)
         if: steps.changes.outputs.skip != 'true'
+        env:
+          SIGNING_MODE: ${{ steps.signing.outputs.mode }}
         run: |
           if [ ! -f debug.keystore ]; then
             if [ -f debug.keystore.base64 ]; then
               base64 -d debug.keystore.base64 > debug.keystore
-            else
+              echo "Restored persistent debug.keystore from debug.keystore.base64"
+            elif [ "$SIGNING_MODE" = "release" ]; then
+              echo "::warning::debug.keystore.base64 is absent; creating temporary debug.keystore ONLY for unit tests (release APK is signed by upload keystore secrets)."
               keytool -genkeypair -noprompt -keystore debug.keystore \
                 -storepass android -alias androiddebugkey -keypass android \
                 -keyalg RSA -keysize 2048 -validity 10000 \
                 -dname "CN=Android Debug,O=Android,C=US"
+            else
+              echo "::error::No persistent signing keystore found! Add debug.keystore.base64 (matching your installed app) or configure GitHub Actions secrets KEYSTORE_BASE64, STORE_PASSWORD, and KEY_PASSWORD. Refusing to generate a random ephemeral keystore because Android rejects updates signed with a different certificate."
+              exit 1
             fi
           fi
 
@@ -187,6 +201,8 @@ jobs:
         if: steps.changes.outputs.skip != 'true'
         env:
           SIGNING_MODE: ${{ steps.signing.outputs.mode }}
+          EXPECTED_SIGNING_CERT_SHA256: ${{ secrets.EXPECTED_SIGNING_CERT_SHA256 }}
+          ALLOW_SIGNING_CHANGE: ${{ github.event.inputs.allow_signing_change || 'false' }}
         run: |
           if [ "$SIGNING_MODE" = "release" ]; then
             APK="app/build/outputs/apk/release/app-release.apk"
@@ -197,12 +213,24 @@ jobs:
           SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
           APKSIGNER=$(command -v apksigner || ls "$SDK_ROOT"/build-tools/*/apksigner 2>/dev/null | sort -V | tail -n 1)
           AAPT2=$(command -v aapt2 || ls "$SDK_ROOT"/build-tools/*/aapt2 2>/dev/null | sort -V | tail -n 1)
-          CERT_OUT=$("$APKSIGNER" verify --print-certs "$APK")
+          CERT_OUT=$("$APKSIGNER" verify --verbose --print-certs "$APK")
           echo "$CERT_OUT"
           CERT_SHA256=$(echo "$CERT_OUT" | sed -n 's/.*SHA-256 digest: \([0-9a-fA-F:]*\).*/\1/p' | head -n 1 | tr -d ':' | tr '[:upper:]' '[:lower:]')
           if [ "${#CERT_SHA256}" -ne 64 ]; then
             echo "::error::Could not extract valid SHA-256 signing certificate fingerprint."
             exit 1
+          fi
+          EXPECTED_CERT=$(echo "${EXPECTED_SIGNING_CERT_SHA256:-}" | tr -d ': -' | tr '[:upper:]' '[:lower:]')
+          if [ -n "$EXPECTED_CERT" ] && [ "$CERT_SHA256" != "$EXPECTED_CERT" ]; then
+            echo "::error::APK signing certificate ($CERT_SHA256) does not match EXPECTED_SIGNING_CERT_SHA256 ($EXPECTED_CERT). Refusing to publish an incompatible update."
+            exit 1
+          fi
+          if [ -f update-manifest.json ] && [ "$ALLOW_SIGNING_CHANGE" != "true" ]; then
+            PREV_CERT=$(python3 -c "import json; d=json.load(open('update-manifest.json')); print(str(d.get('signingCertificate','')).strip().lower().replace(':','').replace('-','').replace(' ',''))")
+            if [ "${#PREV_CERT}" -eq 64 ] && [ "$CERT_SHA256" != "$PREV_CERT" ]; then
+              echo "::error::Signing certificate changed! Built APK cert ($CERT_SHA256) does not match previously published manifest cert ($PREV_CERT). Android cannot update existing installs across different keys. Restore the matching keystore, or re-run workflow_dispatch with allow_signing_change=true only for an intentional key migration."
+              exit 1
+            fi
           fi
           BADGING=$("$AAPT2" dump badging "$APK")
           PKG=$(echo "$BADGING" | sed -n "s/^package: name='\([^']*\)'.*/\1/p")

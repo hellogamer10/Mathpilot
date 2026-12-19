@@ -428,7 +428,57 @@ fun AppUpdatesSectionCard(
                         )
                         UpdateInfoRow("Checksum verification", updateState.checksumVerificationStatus)
                         UpdateInfoRow("Signing verification", updateState.signingVerificationStatus)
+                        UpdateInfoRow(
+                            "Installed cert SHA-256",
+                            updateState.installedCertSha256.ifBlank { "unavailable" },
+                            mono = true
+                        )
+                        UpdateInfoRow(
+                            "Update APK cert SHA-256",
+                            updateState.updateCertSha256.ifBlank { "pending" },
+                            mono = true
+                        )
+                        UpdateInfoRow(
+                            "Expected cert SHA-256",
+                            updateState.expectedCertSha256.ifBlank { "unavailable" },
+                            mono = true
+                        )
+                        UpdateInfoRow(
+                            "APK extracted",
+                            when (updateState.apkExtracted) {
+                                true -> "Yes"
+                                false -> "No"
+                                null -> "Not attempted"
+                            }
+                        )
+                        UpdateInfoRow(
+                            "Package ID match",
+                            when (updateState.packageIdsMatch) {
+                                true -> "Match"
+                                false -> "Mismatch"
+                                null -> "Pending"
+                            }
+                        )
+                        UpdateInfoRow(
+                            "Certificate match",
+                            when (updateState.certificateMatches) {
+                                true -> "Match"
+                                false -> "Mismatch"
+                                null -> "Pending"
+                            }
+                        )
+                        if (updateState.signatureSchemesDetected.isNotBlank()) {
+                            UpdateInfoRow("Signature schemes", updateState.signatureSchemesDetected)
+                        }
                         UpdateInfoRow("Prompt decision", updateState.promptDecisionReason)
+                        if (updateState.verificationFailureReason.isNotBlank()) {
+                            Text(
+                                text = "Verification failure: ${updateState.verificationFailureReason}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.error,
+                                modifier = Modifier.testTag("update_verification_failure_detail")
+                            )
+                        }
                         if (updateState.buildErrorDetail.isNotBlank()) {
                             Text(
                                 text = "Build error: ${updateState.buildErrorDetail}",

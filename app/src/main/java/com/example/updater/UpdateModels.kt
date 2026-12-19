@@ -182,7 +182,15 @@ data class UpdateUiState(
     val signingVerificationStatus: String = "Not verified",
     val promptDecisionReason: String = "Not evaluated yet.",
     val buildErrorDetail: String = "",
-    val buildRunUrl: String = ""
+    val buildRunUrl: String = "",
+    val installedCertSha256: String = "",
+    val updateCertSha256: String = "",
+    val expectedCertSha256: String = "",
+    val apkExtracted: Boolean? = null,
+    val packageIdsMatch: Boolean? = null,
+    val certificateMatches: Boolean? = null,
+    val signatureSchemesDetected: String = "",
+    val verificationFailureReason: String = ""
 )
 
 object UpdateConfig {

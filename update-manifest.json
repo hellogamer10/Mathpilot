@@ -1,11 +1,11 @@
 {
   "status": "ready",
-  "commit": "c24484e9998ef1ffeca1e35df5e517036ce49ba9",
+  "commit": "61d30b6f70772af7e52b18d66e12ef4a3ca5cde8",
   "versionCode": 1,
   "versionName": "1.0",
-  "apkUrl": "https://github.com/hellogamer10/QuizPilot/releases/download/build-v1-c24484e/QuizPilot-v1.0-c24484e.apk",
-  "sha256": "0cc5b4fa75864061c6759db1e537e35c6f770ebeac5827424333d0b8d1ed56a4",
-  "buildTimestamp": "2026-12-19T10:43:34Z",
-  "changedFilesSummary": "1 source file(s) changed: .github/workflows/android-apk.yml",
-  "description": "Verified debug-signed build from commit c24484e."
+  "apkUrl": "https://github.com/hellogamer10/QuizPilot/releases/download/build-v1-61d30b6/QuizPilot-v1.0-61d30b6.apk",
+  "sha256": "f4b2eac5073909bd149d867f7c2921aa494a0b4430fe3c12fe4ad262037eb7ef",
+  "buildTimestamp": "2026-12-19T11:58:24Z",
+  "changedFilesSummary": "19 source file(s) changed: app/src/main/java/com/example/MainActivity.kt, app/src/main/java/com/example/knowledge/AiProviderManager.kt, app/src/main/java/com/example/knowledge/ApiUsageTracker.kt, app/src/main/java/com/example/knowledge/QuestionFingerprint.kt, app/src/main/java/com/example/knowledge/QuizSolverCoordinator.kt",
+  "description": "Verified debug-signed build from commit 61d30b6."
 }

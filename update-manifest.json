@@ -1,11 +1,16 @@
 {
   "status": "ready",
-  "commit": "61d30b6f70772af7e52b18d66e12ef4a3ca5cde8",
-  "versionCode": 1,
-  "versionName": "1.0",
-  "apkUrl": "https://github.com/hellogamer10/QuizPilot/releases/download/build-v1-61d30b6/QuizPilot-v1.0-61d30b6.apk",
-  "sha256": "f4b2eac5073909bd149d867f7c2921aa494a0b4430fe3c12fe4ad262037eb7ef",
-  "buildTimestamp": "2026-12-19T11:58:24Z",
-  "changedFilesSummary": "19 source file(s) changed: app/src/main/java/com/example/MainActivity.kt, app/src/main/java/com/example/knowledge/AiProviderManager.kt, app/src/main/java/com/example/knowledge/ApiUsageTracker.kt, app/src/main/java/com/example/knowledge/QuestionFingerprint.kt, app/src/main/java/com/example/knowledge/QuizSolverCoordinator.kt",
-  "description": "Verified debug-signed build from commit 61d30b6."
+  "commit": "b7f9ad74ec164040e1bff13cc4c76b11844f1d1e",
+  "versionCode": 2,
+  "versionName": "1.1",
+  "artifactFormat": "zip",
+  "apkFilename": "QuizPilot-v1.1-b7f9ad7.apk",
+  "artifactUrl": "https://github.com/hellogamer10/QuizPilot/releases/download/build-v2-b7f9ad7/QuizPilot-v1.1-b7f9ad7.zip",
+  "zipSha256": "5c93d6549407c290281d352ddb100ecf21c41ceeb09d701bf0cd07cf78c386ff",
+  "apkSha256": "2a27918e8d1f513e52b316f84b6f7c1689b13a8726b0686c7588b87e7097a0af",
+  "signingCertificate": "edf6dc98a75cd1253aac4a45065123cee37c50555d0271d299714d19da90bdce",
+  "buildTimestamp": "2026-12-19T12:28:34Z",
+  "changedFileCount": 2,
+  "changedFilesSummary": "2 source file(s) changed: .github/workflows/android-apk.yml, app/build.gradle.kts",
+  "description": "Verified debug-signed build from commit b7f9ad7 (single APK in ZIP archive)."
 }

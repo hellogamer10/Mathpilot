@@ -169,19 +169,44 @@ jobs:
               f.write(data)
           print(f"Decoded KEYSTORE_BASE64 ({len(data)} bytes)")
           PY
-            if [ -n "$STORE_PASSWORD" ] && [ -n "$KEY_PASSWORD" ] && keytool -list -keystore "$TMP_KS" -storepass "$STORE_PASSWORD" -alias upload >/dev/null 2>&1; then
+            STORE_PW="${STORE_PASSWORD//$'\r'/}"
+            STORE_PW="${STORE_PW//$'\n'/}"
+            KEY_PW="${KEY_PASSWORD//$'\r'/}"
+            KEY_PW="${KEY_PW//$'\n'/}"
+            if [ -n "$STORE_PW" ] && [ -z "$KEY_PW" ]; then
+              KEY_PW="$STORE_PW"
+            fi
+
+            KS_HEADER=$(python3 -c 'import sys; d=open(sys.argv[1],"rb").read(4); print(d.hex())' "$TMP_KS")
+            echo "Decoded keystore size=$(wc -c < "$TMP_KS") bytes, header=0x${KS_HEADER}, store_pw_set=$([ -n "$STORE_PW" ] && echo yes || echo no), key_pw_set=$([ -n "$KEY_PW" ] && echo yes || echo no)"
+
+            if [ -n "$STORE_PW" ] && keytool -list -keystore "$TMP_KS" -storepass "$STORE_PW" -alias upload >/dev/null 2>&1; then
               cp "$TMP_KS" "$RUNNER_TEMP/quizpilot-upload.jks"
               rm -f "$TMP_KS"
-              echo "KEYSTORE_PATH=$RUNNER_TEMP/quizpilot-upload.jks" >> "$GITHUB_ENV"
+              {
+                echo "KEYSTORE_PATH=$RUNNER_TEMP/quizpilot-upload.jks"
+                echo "STORE_PASSWORD=$STORE_PW"
+                echo "KEY_PASSWORD=$KEY_PW"
+              } >> "$GITHUB_ENV"
               echo "mode=release" >> "$GITHUB_OUTPUT"
               echo "Signing mode: release (using GitHub Actions upload keystore secret with alias 'upload')"
-            elif keytool -list -keystore "$TMP_KS" -storepass "${STORE_PASSWORD:-android}" -alias androiddebugkey >/dev/null 2>&1; then
+            elif keytool -list -keystore "$TMP_KS" -storepass "${STORE_PW:-android}" -alias androiddebugkey >/dev/null 2>&1; then
               mv "$TMP_KS" debug.keystore
               echo "mode=debug" >> "$GITHUB_OUTPUT"
               echo "Signing mode: debug (restored persistent debug.keystore from KEYSTORE_BASE64 secret)"
             else
+              echo "Inspecting keystore compatibility (no secrets printed)..."
+              if [ -n "$STORE_PW" ] && LIST_OUT=$(keytool -list -keystore "$TMP_KS" -storepass "$STORE_PW" 2>&1); then
+                ALIASES=$(echo "$LIST_OUT" | sed -n 's/^\([^,]*\), .*, PrivateKeyEntry,.*/\1/p' | xargs)
+                echo "::error::KEYSTORE_BASE64 unlocked with STORE_PASSWORD, but alias 'upload' was not found. PrivateKeyEntry alias(es) found: [${ALIASES:-none}]. Re-create upload.jks with '-alias upload' (required by app/build.gradle.kts)."
+              elif LIST_ANDROID=$(keytool -list -keystore "$TMP_KS" -storepass android 2>&1); then
+                ALIASES=$(echo "$LIST_ANDROID" | sed -n 's/^\([^,]*\), .*, PrivateKeyEntry,.*/\1/p' | xargs)
+                echo "::error::KEYSTORE_BASE64 unlocked with password 'android', but alias is [${ALIASES:-none}] instead of 'upload' or 'androiddebugkey'."
+              else
+                ERR_HINT=$(keytool -list -keystore "$TMP_KS" -storepass "${STORE_PW:-android}" 2>&1 | head -n 3 | tr '\n' ' ')
+                echo "::error::Could not open KEYSTORE_BASE64 (header=0x${KS_HEADER}). Note: JKS starts with 0xfeedfeed and PKCS12 starts with 0x3082. keytool output: ${ERR_HINT}. Check that KEYSTORE_BASE64 contains the complete base64 of upload.jks (created with -alias upload) and STORE_PASSWORD matches the password you set."
+              fi
               rm -f "$TMP_KS"
-              echo "::error::KEYSTORE_BASE64 secret could not be opened. Expected either alias 'upload' (with STORE_PASSWORD + KEY_PASSWORD secrets) or alias 'androiddebugkey' (password 'android', matching debug.keystore.base64)."
               exit 1
             fi
           elif [ -f debug.keystore ]; then
@@ -216,8 +241,6 @@ jobs:
         if: steps.changes.outputs.skip != 'true'
         env:
           SIGNING_MODE: ${{ steps.signing.outputs.mode }}
-          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
-          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
           if [ "$SIGNING_MODE" = "release" ]; then
             echo "Running :app:assembleRelease with upload keystore..."

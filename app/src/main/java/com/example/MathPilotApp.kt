@@ -7,6 +7,7 @@ import com.example.data.SettingsRepository
 import com.example.knowledge.AiProviderManager
 import com.example.scanner.ScannerSessionRepository
 import com.example.security.SecureKeyStore
+import com.example.updater.AppUpdateManager
 
 /**
  * Lightweight Application container without DI framework reflection overhead.
@@ -19,6 +20,7 @@ class MathPilotApp : Application() {
     val scannerSessionRepository: ScannerSessionRepository by lazy { ScannerSessionRepository() }
     val secureKeyStore: SecureKeyStore by lazy { SecureKeyStore(this) }
     val aiProviderManager: AiProviderManager by lazy { AiProviderManager(secureKeyStore) }
+    val appUpdateManager: AppUpdateManager by lazy { AppUpdateManager(this) }
 
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)

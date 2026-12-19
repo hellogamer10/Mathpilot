@@ -7,6 +7,9 @@ enum class AiProviderId(val displayName: String, val docsUrl: String) {
     OPENROUTER("OpenRouter (:free)", "https://openrouter.ai/models?max_price=0")
 }
 
+/**
+ * Backwards-compatible provider-level summary health status.
+ */
 enum class ProviderHealthStatus(val label: String) {
     UNCONFIGURED("No Key Set"),
     READY("Ready"),
@@ -19,11 +22,105 @@ enum class ProviderHealthStatus(val label: String) {
     UNAVAILABLE("Provider Unavailable")
 }
 
+/**
+ * Structured API error classifications for accurate diagnosis and fallback decisions.
+ */
+enum class ApiErrorCode {
+    SUCCESS,
+    INVALID_API_KEY,
+    MODEL_NOT_FOUND,
+    UNSUPPORTED_METHOD,
+    QUOTA_EXCEEDED,
+    RATE_LIMITED,
+    BILLING_OR_ACCESS_RESTRICTION,
+    NETWORK_ERROR,
+    SERVER_ERROR
+}
+
+/**
+ * Clear per-key health statuses displayed on the API Health Dashboard.
+ */
+enum class ApiKeyHealthStatus(val label: String) {
+    WORKING("Working"),
+    INVALID_KEY("Invalid key"),
+    MODEL_UNAVAILABLE("Model unavailable"),
+    QUOTA_EXHAUSTED("Quota exhausted"),
+    RATE_LIMITED("Rate limited"),
+    NETWORK_ERROR("Network error"),
+    ACCESS_RESTRICTED("Access restricted"),
+    FREE_TIER_UNVERIFIED("Free-tier unverified"),
+    NOT_TESTED("Not tested")
+}
+
+/**
+ * Honest free-tier pricing verification status for discovered models and keys.
+ */
+enum class FreeTierStatus(val label: String) {
+    VERIFIED_FREE("Verified Free"),
+    PAID("Paid"),
+    UNVERIFIED("Free-tier unverified")
+}
+
 data class FreeModelOption(
     val id: String,
     val displayName: String,
     val isVerifiedFree: Boolean,
-    val note: String = "Free tier"
+    val note: String = "Free tier",
+    val freeTierStatus: FreeTierStatus = if (isVerifiedFree) FreeTierStatus.VERIFIED_FREE else FreeTierStatus.UNVERIFIED
+)
+
+data class DiscoveredModel(
+    val id: String,
+    val displayName: String,
+    val freeTierStatus: FreeTierStatus,
+    val supportsGeneration: Boolean,
+    val supportedMethods: List<String> = emptyList(),
+    val contextWindow: Int? = null,
+    val pricingNote: String = ""
+) {
+    fun toFreeModelOption(): FreeModelOption = FreeModelOption(
+        id = id,
+        displayName = displayName,
+        isVerifiedFree = freeTierStatus == FreeTierStatus.VERIFIED_FREE,
+        note = pricingNote.ifBlank { freeTierStatus.label },
+        freeTierStatus = freeTierStatus
+    )
+}
+
+/**
+ * Independent UI health & configuration snapshot for a single saved API key.
+ */
+data class ApiKeyUiState(
+    val id: String,
+    val provider: AiProviderId,
+    val label: String,
+    val maskedKey: String,
+    val isPreferred: Boolean,
+    val enabled: Boolean,
+    val validationStatus: String = "Not tested",
+    val isKeyValid: Boolean? = null,
+    val connectionStatus: String = "Not tested",
+    val healthStatus: ApiKeyHealthStatus = ApiKeyHealthStatus.NOT_TESTED,
+    val errorCode: ApiErrorCode? = null,
+    val availableModels: List<DiscoveredModel> = emptyList(),
+    val selectedModel: String = "",
+    val generationTestResult: String = "Not tested",
+    val generationTestPassed: Boolean? = null,
+    val freeTierStatus: FreeTierStatus = FreeTierStatus.UNVERIFIED,
+    val quotaSummary: String? = null,
+    val lastCheckedAtMillis: Long? = null,
+    val lastSuccessfulCheckAtMillis: Long? = null,
+    val lastError: String? = null,
+    val isChecking: Boolean = false,
+    val cooldownUntilMillis: Long? = null,
+    val modelsFetchedLive: Boolean = false
+)
+
+data class ApiHealthCheckProgress(
+    val completed: Int = 0,
+    val total: Int = 0,
+    val isRunning: Boolean = false,
+    val currentLabel: String = ""
 )
 
 data class ProviderUiState(
@@ -37,7 +134,10 @@ data class ProviderUiState(
     val quotaSummary: String? = null,
     val cooldownUntilMillis: Long? = null,
     val lastCheckedAtMillis: Long? = null,
-    val availableModels: List<FreeModelOption> = emptyList()
+    val availableModels: List<FreeModelOption> = emptyList(),
+    val keys: List<ApiKeyUiState> = emptyList(),
+    val discoveredModels: List<DiscoveredModel> = emptyList(),
+    val isChecking: Boolean = false
 )
 
 data class ApiSetupGuideItem(
@@ -59,22 +159,22 @@ data class ApiSetupGuideItem(
 object FreeProviderCatalog {
 
     val geminiFreeModels = listOf(
-        FreeModelOption("gemini-2.5-flash", "Gemini 2.5 Flash (Default Free Tier)", true, "Fast multimodal & reasoning free tier"),
-        FreeModelOption("gemini-2.0-flash", "Gemini 2.0 Flash (Free Tier)", true, "Balanced free-tier RPM/RPD"),
-        FreeModelOption("gemini-2.5-flash-lite", "Gemini 2.5 Flash Lite (Free Tier)", true, "Highest free-tier request budget")
+        FreeModelOption("gemini-2.5-flash", "Gemini 2.5 Flash", false, "Live project tier unverified until checked", FreeTierStatus.UNVERIFIED),
+        FreeModelOption("gemini-2.0-flash", "Gemini 2.0 Flash", false, "Live project tier unverified until checked", FreeTierStatus.UNVERIFIED),
+        FreeModelOption("gemini-2.5-flash-lite", "Gemini 2.5 Flash Lite", false, "Live project tier unverified until checked", FreeTierStatus.UNVERIFIED)
     )
 
     val groqFreeModels = listOf(
-        FreeModelOption("llama-3.3-70b-versatile", "Llama 3.3 70B Versatile (Free Tier)", true, "High-accuracy free tier"),
-        FreeModelOption("llama-3.1-8b-instant", "Llama 3.1 8B Instant (Free Tier)", true, "Low-latency free tier"),
-        FreeModelOption("qwen/qwen3-32b", "Qwen 3 32B (Free Tier)", true, "Reasoning free tier")
+        FreeModelOption("llama-3.3-70b-versatile", "Llama 3.3 70B Versatile", false, "Live account tier unverified until checked", FreeTierStatus.UNVERIFIED),
+        FreeModelOption("llama-3.1-8b-instant", "Llama 3.1 8B Instant", false, "Live account tier unverified until checked", FreeTierStatus.UNVERIFIED),
+        FreeModelOption("qwen/qwen3-32b", "Qwen 3 32B", false, "Live account tier unverified until checked", FreeTierStatus.UNVERIFIED)
     )
 
     val openRouterDefaultFreeModels = listOf(
-        FreeModelOption("meta-llama/llama-3.3-70b-instruct:free", "Llama 3.3 70B Instruct (:free)", true, "$0 prompt & $0 completion"),
-        FreeModelOption("google/gemma-3-27b-it:free", "Gemma 3 27B IT (:free)", true, "$0 prompt & $0 completion"),
-        FreeModelOption("deepseek/deepseek-r1-0528:free", "DeepSeek R1 (:free)", true, "$0 prompt & $0 completion"),
-        FreeModelOption("mistralai/mistral-small-3.1-24b-instruct:free", "Mistral Small 3.1 24B (:free)", true, "$0 prompt & $0 completion")
+        FreeModelOption("meta-llama/llama-3.3-70b-instruct:free", "Llama 3.3 70B Instruct (:free)", true, "$0 prompt & $0 completion (verify live)", FreeTierStatus.VERIFIED_FREE),
+        FreeModelOption("google/gemma-3-27b-it:free", "Gemma 3 27B IT (:free)", true, "$0 prompt & $0 completion (verify live)", FreeTierStatus.VERIFIED_FREE),
+        FreeModelOption("deepseek/deepseek-r1-0528:free", "DeepSeek R1 (:free)", true, "$0 prompt & $0 completion (verify live)", FreeTierStatus.VERIFIED_FREE),
+        FreeModelOption("mistralai/mistral-small-3.1-24b-instruct:free", "Mistral Small 3.1 24B (:free)", true, "$0 prompt & $0 completion (verify live)", FreeTierStatus.VERIFIED_FREE)
     )
 
     fun defaultModelsFor(provider: AiProviderId): List<FreeModelOption> = when (provider) {
@@ -82,8 +182,31 @@ object FreeProviderCatalog {
         AiProviderId.GROQ -> groqFreeModels
         AiProviderId.OPENROUTER -> openRouterDefaultFreeModels
         AiProviderId.WOLFRAM_ALPHA -> listOf(
-            FreeModelOption("short-answers-v1", "Short Answers API (Free Non-Commercial)", true, "Exact math & physics verification")
+            FreeModelOption("short-answers-v1", "Short Answers API", false, "Free Starter tier unverified until checked", FreeTierStatus.UNVERIFIED)
         )
+    }
+
+    fun defaultDiscoveredModelsFor(provider: AiProviderId): List<DiscoveredModel> =
+        defaultModelsFor(provider).map { opt ->
+            DiscoveredModel(
+                id = opt.id,
+                displayName = opt.displayName,
+                freeTierStatus = opt.freeTierStatus,
+                supportsGeneration = true,
+                supportedMethods = when (provider) {
+                    AiProviderId.GEMINI -> listOf("generateContent")
+                    AiProviderId.GROQ, AiProviderId.OPENROUTER -> listOf("chat.completions")
+                    AiProviderId.WOLFRAM_ALPHA -> listOf("short-answers")
+                },
+                pricingNote = opt.note
+            )
+        }
+
+    fun defaultModelIdFor(provider: AiProviderId): String = when (provider) {
+        AiProviderId.WOLFRAM_ALPHA -> "short-answers-v1"
+        AiProviderId.GEMINI -> "gemini-2.5-flash"
+        AiProviderId.GROQ -> "llama-3.3-70b-versatile"
+        AiProviderId.OPENROUTER -> "meta-llama/llama-3.3-70b-instruct:free"
     }
 
     val setupGuides: List<ApiSetupGuideItem> = listOf(
@@ -119,66 +242,63 @@ object FreeProviderCatalog {
             howToGetSteps = listOf(
                 "1. Open developer.wolframalpha.com and sign in with a free Wolfram account.",
                 "2. Open 'My Apps' → click 'Get an AppID' and choose the Short Answers API (non-commercial).",
-                "3. Copy your AppID and paste it into Wolfram|Alpha Settings in QuizPilot."
+                "3. Copy your AppID and add it under Wolfram|Alpha in QuizPilot API Health Dashboard."
             ),
-            limitReachedAction = "QuizPilot cools down Wolfram|Alpha and relies cleanly on its local exact Math Engine."
+            limitReachedAction = "QuizPilot cools down Wolfram|Alpha and falls back cleanly to other healthy keys or the local exact Math Engine."
         ),
         ApiSetupGuideItem(
             id = "gemini",
             title = "Google Gemini API",
-            subtitle = "Google AI Studio • Free Tier Models Only",
-            whatItDoes = "Provides optional explanation and reasoning for conceptual questions, multiple-choice analysis, and multi-subject help.",
+            subtitle = "Google AI Studio • Multiple Keys Supported",
+            whatItDoes = "Validates each key independently using the official models endpoint, lists models supporting generateContent, and provides academic explanations.",
             bestFor = "Physics, Biology, Chemistry, History, Civics, Literature, Grammar, and tricky word problems.",
             worksOffline = "Requires Online mode and internet connection.",
             whyKeyNeeded = "Personal API keys keep requests under your own free-tier quota without requiring a shared server.",
-            freeLimitSummary = "Free Tier has published RPM/TPM/RPD caps (typically lower RPD; exact limits depend on your AI Studio tier).",
-            billingSafetyNote = "Google Gemini free tier works only if your project does NOT have Cloud Billing enabled. Verify Google AI Studio billing settings before use.",
+            freeLimitSummary = "Free Tier caps depend on your AI Studio project. Check whether billing is disabled on your project.",
+            billingSafetyNote = "Google Gemini's models endpoint does not return billing tier status, so QuizPilot marks it 'Free-tier unverified' until you confirm your project has no Cloud Billing linked.",
             officialUrl = "https://aistudio.google.com/",
             howToGetSteps = listOf(
                 "1. Visit aistudio.google.com and sign in with your Google account.",
                 "2. Select 'Get API key' → 'Create API key' on a Free-tier (unbilled) project.",
-                "3. Verify the project shows 'Free of charge' (no Cloud Billing linked).",
-                "4. Paste the key in QuizPilot Settings and tap 'Test Connection'."
+                "3. Add one or more keys in QuizPilot; each key is checked independently with header auth."
             ),
-            limitReachedAction = "Stops cleanly on 429, sets cooldown, and uses Public Knowledge sources (Wikipedia/Wikidata) instead."
+            limitReachedAction = "Automatically rotates to another valid Gemini key or fallback provider on rate limit or quota exhaustion."
         ),
         ApiSetupGuideItem(
             id = "groq",
             title = "Groq API",
-            subtitle = "GroqCloud Developer Free Tier",
-            whatItDoes = "Fast open-weight LLM inference (Llama 3.3, Qwen) for academic explanation and quiz reasoning.",
+            subtitle = "GroqCloud Developer Tier • Live Model Discovery",
+            whatItDoes = "Discovers available chat models directly from Groq's official /models endpoint and provides fast open-weight inference.",
             bestFor = "Fast explanations across Computer Science, Science, History, Economics, and English.",
             worksOffline = "Requires Online mode and internet connection.",
             whyKeyNeeded = "Groq requires your own developer API key to authorize requests.",
-            freeLimitSummary = "Groq free Developer tier includes RPM, RPD, and daily token caps (varying by model; e.g., ~1,000–14,400 RPD depending on model).",
-            billingSafetyNote = "Keep your Groq account on the Free plan without adding Developer paid payment methods.",
+            freeLimitSummary = "Groq Developer tier applies per-model RPM, RPD, and token caps.",
+            billingSafetyNote = "Keep your Groq account on the Free plan without adding paid payment methods. Account billing tier is not exposed by /models, so QuizPilot marks it 'Free-tier unverified'.",
             officialUrl = "https://console.groq.com/",
             howToGetSteps = listOf(
                 "1. Sign in at console.groq.com.",
                 "2. Go to 'API Keys' → 'Create API Key'.",
-                "3. Confirm your plan is on the Free tier (no credit card added).",
-                "4. Paste the gsk_... key into QuizPilot Settings."
+                "3. Add one or more gsk_... keys in QuizPilot and tap 'Check This Key'."
             ),
-            limitReachedAction = "Parses Retry-After headers, pauses Groq until reset, and continues via public sources."
+            limitReachedAction = "Parses Retry-After headers, pauses only the affected key, and falls back to another healthy key or provider."
         ),
         ApiSetupGuideItem(
             id = "openrouter",
             title = "OpenRouter (:free models only)",
-            subtitle = "Strict Zero-Cost Filter Enforced ($0 / token)",
-            whatItDoes = "Queries only OpenRouter models whose live /api/v1/models pricing is strictly prompt=0 AND completion=0.",
+            subtitle = "Live Pricing Verification Enforced ($0 / token)",
+            whatItDoes = "Validates keys via /api/v1/auth/key and checks live /api/v1/models pricing so prompt, completion, and request costs are strictly $0.",
             bestFor = "Flexible free-tier model variety with live pricing verification.",
             worksOffline = "Requires Online mode and internet connection.",
             whyKeyNeeded = "OpenRouter requires a free account API key even for :free routes.",
-            freeLimitSummary = "Unpurchased accounts: typically ~50 free requests/day (subject to upstream :free provider limits & per-minute caps).",
-            billingSafetyNote = "OpenRouter accounts with paid credit may route to paid models unless strictly blocked by the app. QuizPilot inspects live OpenRouter pricing metadata and blocks any paid or unverified model.",
+            freeLimitSummary = "Free limits depend on account standing and upstream :free provider caps.",
+            billingSafetyNote = "QuizPilot inspects live OpenRouter pricing metadata and blocks paid models automatically (and unverified models in Free-Only mode).",
             officialUrl = "https://openrouter.ai/models?max_price=0",
             howToGetSteps = listOf(
                 "1. Create a free account at openrouter.ai without buying credits.",
                 "2. Go to Keys → Create Key.",
-                "3. Paste the key in QuizPilot; QuizPilot checks openrouter.ai/api/v1/models and lets you pick only verified $0 models.",
-                "4. Paid models are strictly blocked by QuizPilot."
+                "3. Add one or more sk-or-v1-... keys in QuizPilot; paid models are blocked automatically."
             ),
-            limitReachedAction = "Paid or unverified models trigger Paid Model Blocked (zero charge), and rate limits fall back to public knowledge APIs."
+            limitReachedAction = "Paid or unverified models are blocked before generation, and rate-limited keys rotate cleanly to backups."
         )
     )
 }

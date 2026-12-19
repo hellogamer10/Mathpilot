@@ -3,41 +3,60 @@ package com.example.knowledge
 import com.example.data.AppSettings
 import com.example.math.MathSolveResult
 import com.example.math.ProblemSource
-import com.example.math.QuestionType
 import com.example.math.SourceReference
 import com.example.math.SubjectCategory
 import com.example.security.SecureKeyStore
+import com.example.security.StoredApiKeyMeta
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import org.json.JSONArray
-import org.json.JSONObject
-import java.net.URLEncoder
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withContext
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
- * Coordinates optional, user-supplied AI & Wolfram|Alpha providers in Online Mode:
- * - Zero embedded/developer keys. Uses [SecureKeyStore] only.
- * - Strict zero-cost enforcement: OpenRouter models are checked against live
- *   `https://openrouter.ai/api/v1/models` (`pricing.prompt == 0 && pricing.completion == 0`),
- *   blocking any paid or unverified model (`QuizErrorType.PAID_MODEL_BLOCKED`).
- * - Tracks rate limits (`Retry-After`, `x-ratelimit-*`), cooldown windows, health status,
- *   and last-checked timestamps without auto-retry loops or paid fallbacks.
+ * Coordinates optional, user-supplied AI & Wolfram|Alpha providers and multiple keys per provider:
+ * - Zero embedded/developer keys. Uses encrypted [SecureKeyStore] only.
+ * - Independent validation, model discovery, generation testing, quota tracking, and cooldown per key.
+ * - Automatic safe fallback across healthy keys and configured providers (can be disabled for manual mode).
+ * - Strict zero-cost protection: OpenRouter models checked against live `/api/v1/models` pricing;
+ *   paid models are always blocked, and unverified models are blocked in Free-Only mode.
+ * - Offline mode strictly performs zero network requests.
  */
 class AiProviderManager(private val keyStore: SecureKeyStore) {
 
-    private data class RuntimeHealth(
-        val health: ProviderHealthStatus,
-        val statusMessage: String? = null,
+    private data class RuntimeKeyHealth(
+        val healthStatus: ApiKeyHealthStatus = ApiKeyHealthStatus.NOT_TESTED,
+        val validationStatus: String = "Not tested",
+        val isKeyValid: Boolean? = null,
+        val connectionStatus: String = "Not tested",
+        val errorCode: ApiErrorCode? = null,
+        val generationTestResult: String = "Not tested",
+        val generationTestPassed: Boolean? = null,
+        val freeTierStatus: FreeTierStatus = FreeTierStatus.UNVERIFIED,
         val quotaSummary: String? = null,
+        val lastCheckedAtMillis: Long? = null,
+        val lastSuccessfulCheckAtMillis: Long? = null,
+        val lastError: String? = null,
         val cooldownUntilMillis: Long? = null,
-        val lastCheckedAtMillis: Long? = null
+        val discoveredModels: List<DiscoveredModel> = emptyList(),
+        val modelsFetchedAtMillis: Long = 0L,
+        val modelsFetchedLive: Boolean = false
     )
 
-    private val healthMap = ConcurrentHashMap<AiProviderId, RuntimeHealth>()
+    private val keyHealthMap = ConcurrentHashMap<String, RuntimeKeyHealth>()
+    private val inFlightKeyChecks = ConcurrentHashMap.newKeySet<String>()
 
     @Volatile
-    private var openRouterFreeCatalog: List<FreeModelOption> = FreeProviderCatalog.openRouterDefaultFreeModels
+    private var openRouterCatalog: List<DiscoveredModel> =
+        FreeProviderCatalog.defaultDiscoveredModelsFor(AiProviderId.OPENROUTER)
 
     @Volatile
     private var openRouterCatalogFetchedAt: Long = 0L
@@ -48,106 +67,360 @@ class AiProviderManager(private val keyStore: SecureKeyStore) {
     private val _providerStates = MutableStateFlow<List<ProviderUiState>>(emptyList())
     val providerStates: StateFlow<List<ProviderUiState>> = _providerStates.asStateFlow()
 
+    private val _healthProgress = MutableStateFlow(ApiHealthCheckProgress())
+    val healthProgress: StateFlow<ApiHealthCheckProgress> = _healthProgress.asStateFlow()
+
+    private val _checkingKeyIds = MutableStateFlow<Set<String>>(emptySet())
+    val checkingKeyIds: StateFlow<Set<String>> = _checkingKeyIds.asStateFlow()
+
     fun refreshStates(settings: AppSettings) {
         val now = System.currentTimeMillis()
         val orderedIds = parsePriorityOrder(settings.providerPriorityOrder)
-        _providerStates.value = orderedIds.map { id ->
-            val enabled = isEnabled(id, settings)
-            val hasKey = keyStore.hasKey(id)
-            val masked = if (hasKey) keyStore.getMaskedKey(id) else ""
-            val selectedModel = selectedModelFor(id, settings)
-            val rt = healthMap[id]
-            val cooldownActive = rt?.cooldownUntilMillis != null && rt.cooldownUntilMillis > now
-            val health = when {
-                !hasKey -> ProviderHealthStatus.UNCONFIGURED
-                rt != null && (cooldownActive || rt.health != ProviderHealthStatus.RATE_LIMITED) -> rt.health
-                else -> ProviderHealthStatus.READY
+        val activeChecks = _checkingKeyIds.value
+
+        _providerStates.value = orderedIds.map { providerId ->
+            val enabled = isEnabled(providerId, settings)
+            val providerSelectedModel = selectedModelFor(providerId, settings)
+            val metas = keyStore.listKeys(providerId)
+
+            val keyStates = metas.map { meta ->
+                val rt = keyHealthMap[meta.id] ?: RuntimeKeyHealth()
+                val cooldownActive = rt.cooldownUntilMillis != null && rt.cooldownUntilMillis > now
+                val resolvedModel = meta.selectedModel.ifBlank { providerSelectedModel }
+                val models = when {
+                    rt.discoveredModels.isNotEmpty() -> rt.discoveredModels
+                    providerId == AiProviderId.OPENROUTER -> openRouterCatalog
+                    else -> FreeProviderCatalog.defaultDiscoveredModelsFor(providerId)
+                }
+                val displayHealth = when {
+                    rt.healthStatus == ApiKeyHealthStatus.RATE_LIMITED && !cooldownActive && rt.isKeyValid == true -> {
+                        if (rt.freeTierStatus == FreeTierStatus.UNVERIFIED) ApiKeyHealthStatus.FREE_TIER_UNVERIFIED
+                        else ApiKeyHealthStatus.WORKING
+                    }
+                    else -> rt.healthStatus
+                }
+                ApiKeyUiState(
+                    id = meta.id,
+                    provider = providerId,
+                    label = meta.label,
+                    maskedKey = meta.maskedPreview,
+                    isPreferred = meta.isPreferred,
+                    enabled = enabled,
+                    validationStatus = rt.validationStatus,
+                    isKeyValid = rt.isKeyValid,
+                    connectionStatus = rt.connectionStatus,
+                    healthStatus = displayHealth,
+                    errorCode = rt.errorCode,
+                    availableModels = models,
+                    selectedModel = resolvedModel,
+                    generationTestResult = rt.generationTestResult,
+                    generationTestPassed = rt.generationTestPassed,
+                    freeTierStatus = rt.freeTierStatus,
+                    quotaSummary = rt.quotaSummary,
+                    lastCheckedAtMillis = rt.lastCheckedAtMillis,
+                    lastSuccessfulCheckAtMillis = rt.lastSuccessfulCheckAtMillis,
+                    lastError = rt.lastError,
+                    isChecking = meta.id in activeChecks,
+                    cooldownUntilMillis = if (cooldownActive) rt.cooldownUntilMillis else null,
+                    modelsFetchedLive = rt.modelsFetchedLive || (providerId == AiProviderId.OPENROUTER && openRouterCatalogVerifiedLive)
+                )
             }
-            val models = if (id == AiProviderId.OPENROUTER) {
-                openRouterFreeCatalog
+
+            val preferredKeyState = keyStates.firstOrNull { it.isPreferred } ?: keyStates.firstOrNull()
+            val providerModels = when {
+                preferredKeyState != null && preferredKeyState.availableModels.isNotEmpty() -> preferredKeyState.availableModels
+                providerId == AiProviderId.OPENROUTER -> openRouterCatalog
+                else -> FreeProviderCatalog.defaultDiscoveredModelsFor(providerId)
+            }
+            val freeOptionModels = if (providerId == AiProviderId.OPENROUTER && openRouterCatalogVerifiedLive) {
+                providerModels.filter { it.freeTierStatus == FreeTierStatus.VERIFIED_FREE }.map { it.toFreeModelOption() }
             } else {
-                FreeProviderCatalog.defaultModelsFor(id)
+                providerModels.filter { it.supportsGeneration }.map { it.toFreeModelOption() }
             }
+
+            val summaryHealth = summarizeProviderHealth(keyStates)
             ProviderUiState(
-                id = id,
+                id = providerId,
                 enabled = enabled,
-                hasKey = hasKey,
-                maskedKey = masked,
-                selectedModel = selectedModel,
-                health = health,
-                statusMessage = rt?.statusMessage,
-                quotaSummary = rt?.quotaSummary,
-                cooldownUntilMillis = if (cooldownActive) rt?.cooldownUntilMillis else null,
-                lastCheckedAtMillis = rt?.lastCheckedAtMillis,
-                availableModels = models
+                hasKey = keyStates.isNotEmpty(),
+                maskedKey = preferredKeyState?.maskedKey ?: "",
+                selectedModel = preferredKeyState?.selectedModel ?: providerSelectedModel,
+                health = summaryHealth,
+                statusMessage = preferredKeyState?.lastError ?: preferredKeyState?.generationTestResult?.takeIf { it != "Not tested" },
+                quotaSummary = preferredKeyState?.quotaSummary,
+                cooldownUntilMillis = preferredKeyState?.cooldownUntilMillis,
+                lastCheckedAtMillis = keyStates.mapNotNull { it.lastCheckedAtMillis }.maxOrNull(),
+                availableModels = freeOptionModels,
+                keys = keyStates,
+                discoveredModels = providerModels,
+                isChecking = keyStates.any { it.isChecking }
             )
         }
     }
 
     fun hasHealthyAiOrWolfram(settings: AppSettings, forMathVerification: Boolean): Boolean {
-        val now = System.currentTimeMillis()
-        if (forMathVerification && settings.wolframEnabled && keyStore.hasKey(AiProviderId.WOLFRAM_ALPHA)) {
-            val rt = healthMap[AiProviderId.WOLFRAM_ALPHA]
-            if (rt?.cooldownUntilMillis == null || rt.cooldownUntilMillis <= now) {
-                if (rt?.health != ProviderHealthStatus.INVALID_KEY) return true
-            }
+        if (settings.offlineOnlyMode) return false
+        if (forMathVerification && settings.wolframEnabled) {
+            if (eligibleKeysForProvider(AiProviderId.WOLFRAM_ALPHA).isNotEmpty()) return true
         }
-        return getNextEligibleAiProvider(settings) != null
+        return buildCandidateKeyList(settings, includeWolfram = false).isNotEmpty()
     }
 
     fun getNextEligibleAiProvider(settings: AppSettings): AiProviderId? {
-        val now = System.currentTimeMillis()
-        val ordered = parsePriorityOrder(settings.providerPriorityOrder)
-            .filter { it != AiProviderId.WOLFRAM_ALPHA }
-        for (id in ordered) {
-            if (!isEnabled(id, settings)) continue
-            if (!keyStore.hasKey(id)) continue
-            val rt = healthMap[id]
-            if (rt?.health == ProviderHealthStatus.INVALID_KEY) continue
-            if (rt?.health == ProviderHealthStatus.PAID_MODEL_BLOCKED) continue
-            if (rt?.cooldownUntilMillis != null && rt.cooldownUntilMillis > now) continue
-            return id
-        }
-        return null
+        if (settings.offlineOnlyMode) return null
+        return buildCandidateKeyList(settings, includeWolfram = false).firstOrNull()?.provider
     }
 
     fun clearHealth(provider: AiProviderId) {
-        healthMap.remove(provider)
+        keyStore.listKeys(provider).forEach { keyHealthMap.remove(it.id) }
+    }
+
+    fun clearKeyHealth(keyId: String) {
+        keyHealthMap.remove(keyId)
+    }
+
+    fun clearAllModelCaches() {
+        openRouterCatalogVerifiedLive = false
+        openRouterCatalogFetchedAt = 0L
+        keyHealthMap.entries.forEach { (id, rt) ->
+            keyHealthMap[id] = rt.copy(modelsFetchedAtMillis = 0L, modelsFetchedLive = false)
+        }
     }
 
     /**
-     * Online Math Verification: executes at most ONE request against Wolfram|Alpha (if enabled & keyed)
-     * OR the top-priority healthy AI provider (if enabled & keyed).
+     * Checks every saved API key across all providers concurrently (bounded by Semaphore(3))
+     * so 2 GB RAM devices stay responsive while each key is evaluated independently.
+     */
+    suspend fun checkAllKeys(
+        settings: AppSettings,
+        forceModelRefresh: Boolean = false
+    ): List<ApiKeyUiState> = withContext(Dispatchers.IO) {
+        if (settings.offlineOnlyMode) {
+            _healthProgress.value = ApiHealthCheckProgress(isRunning = false, currentLabel = "Offline mode — checks skipped")
+            refreshStates(settings)
+            return@withContext emptyList()
+        }
+        val allKeys = keyStore.listKeys()
+        if (allKeys.isEmpty()) {
+            _healthProgress.value = ApiHealthCheckProgress(0, 0, false, "")
+            refreshStates(settings)
+            return@withContext emptyList()
+        }
+        val completed = AtomicInteger(0)
+        val total = allKeys.size
+        _healthProgress.value = ApiHealthCheckProgress(0, total, true, "Checking $total API key(s)...")
+        val semaphore = Semaphore(MAX_CONCURRENT_CHECKS)
+
+        val results = coroutineScope {
+            allKeys.map { meta ->
+                async {
+                    semaphore.withPermit {
+                        _healthProgress.value = _healthProgress.value.copy(currentLabel = meta.label)
+                        val res = runSingleKeyCheck(meta, settings, forceModelRefresh = forceModelRefresh, runGenerationTest = true)
+                        val done = completed.incrementAndGet()
+                        _healthProgress.value = ApiHealthCheckProgress(
+                            completed = done,
+                            total = total,
+                            isRunning = done < total,
+                            currentLabel = if (done < total) "Checked ${meta.label}" else "All checks complete"
+                        )
+                        res
+                    }
+                }
+            }.awaitAll()
+        }
+        _healthProgress.value = ApiHealthCheckProgress(total, total, false, "All checks complete")
+        refreshStates(settings)
+        results.filterNotNull()
+    }
+
+    suspend fun checkSingleKey(
+        keyId: String,
+        settings: AppSettings,
+        forceModelRefresh: Boolean = false
+    ): ApiKeyUiState? = withContext(Dispatchers.IO) {
+        if (settings.offlineOnlyMode) return@withContext null
+        val meta = keyStore.getKeyMeta(keyId) ?: return@withContext null
+        val res = runSingleKeyCheck(meta, settings, forceModelRefresh = forceModelRefresh, runGenerationTest = true)
+        refreshStates(settings)
+        res
+    }
+
+    suspend fun refreshModelsForKey(
+        keyId: String,
+        settings: AppSettings
+    ): ApiKeyUiState? = withContext(Dispatchers.IO) {
+        if (settings.offlineOnlyMode) return@withContext null
+        val meta = keyStore.getKeyMeta(keyId) ?: return@withContext null
+        if (!markCheckStarted(keyId, settings)) return@withContext getKeyUiState(keyId, settings)
+        try {
+            val apiKey = keyStore.getKeyById(keyId)
+            if (apiKey.isNullOrBlank()) {
+                setKeyHealth(
+                    keyId,
+                    RuntimeKeyHealth(
+                        healthStatus = ApiKeyHealthStatus.INVALID_KEY,
+                        validationStatus = "Missing secret",
+                        isKeyValid = false,
+                        connectionStatus = "Disconnected",
+                        errorCode = ApiErrorCode.INVALID_API_KEY,
+                        lastCheckedAtMillis = System.currentTimeMillis(),
+                        lastError = "Stored key could not be decrypted. Please re-enter it."
+                    )
+                )
+            } else {
+                val now = System.currentTimeMillis()
+                val prev = keyHealthMap[keyId] ?: RuntimeKeyHealth()
+                val discovery = ProviderApiClients.discoverModels(meta.provider, apiKey, keyStore)
+                if (discovery.succeeded) {
+                    if (meta.provider == AiProviderId.OPENROUTER) {
+                        openRouterCatalog = discovery.models
+                        openRouterCatalogFetchedAt = now
+                        openRouterCatalogVerifiedLive = true
+                    }
+                    setKeyHealth(
+                        keyId,
+                        prev.copy(
+                            isKeyValid = if (meta.provider != AiProviderId.OPENROUTER) true else prev.isKeyValid,
+                            validationStatus = if (meta.provider != AiProviderId.OPENROUTER) "Valid" else prev.validationStatus,
+                            connectionStatus = "Connected",
+                            quotaSummary = discovery.quotaSummary ?: prev.quotaSummary,
+                            discoveredModels = discovery.models,
+                            modelsFetchedAtMillis = now,
+                            modelsFetchedLive = true,
+                            lastCheckedAtMillis = now,
+                            lastSuccessfulCheckAtMillis = now,
+                            lastError = null
+                        )
+                    )
+                } else {
+                    val err = discovery.error!!
+                    setKeyHealth(
+                        keyId,
+                        prev.copy(
+                            healthStatus = err.healthStatus,
+                            isKeyValid = if (err.errorCode == ApiErrorCode.INVALID_API_KEY) false else prev.isKeyValid,
+                            validationStatus = if (err.errorCode == ApiErrorCode.INVALID_API_KEY) "Invalid key" else prev.validationStatus,
+                            connectionStatus = if (err.errorCode == ApiErrorCode.NETWORK_ERROR) "Network error" else "Error",
+                            errorCode = err.errorCode,
+                            quotaSummary = err.quotaSummary ?: prev.quotaSummary,
+                            lastCheckedAtMillis = now,
+                            lastError = err.message
+                        )
+                    )
+                }
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } finally {
+            markCheckFinished(keyId, settings)
+        }
+        getKeyUiState(keyId, settings)
+    }
+
+    suspend fun testModelForKey(
+        keyId: String,
+        modelIdOverride: String?,
+        settings: AppSettings
+    ): ApiKeyUiState? = withContext(Dispatchers.IO) {
+        if (settings.offlineOnlyMode) return@withContext null
+        val meta = keyStore.getKeyMeta(keyId) ?: return@withContext null
+        if (!modelIdOverride.isNullOrBlank()) {
+            keyStore.updateKey(keyId, selectedModel = modelIdOverride.trim())
+        }
+        val updatedMeta = keyStore.getKeyMeta(keyId) ?: meta
+        val res = runSingleKeyCheck(updatedMeta, settings, forceModelRefresh = false, runGenerationTest = true)
+        refreshStates(settings)
+        res
+    }
+
+    fun testConnection(provider: AiProviderId, settings: AppSettings): ProviderUiState {
+        val meta = keyStore.getPreferredKeyMeta(provider)
+        if (meta == null) {
+            refreshStates(settings)
+            return _providerStates.value.first { it.id == provider }
+        }
+        runSingleKeyCheckSync(meta, settings, forceModelRefresh = provider == AiProviderId.OPENROUTER, runGenerationTest = true)
+        refreshStates(settings)
+        return _providerStates.value.first { it.id == provider }
+    }
+
+    fun refreshOpenRouterFreeCatalog(forceRefresh: Boolean = false): List<FreeModelOption> {
+        val now = System.currentTimeMillis()
+        if (!forceRefresh && openRouterCatalogVerifiedLive && (now - openRouterCatalogFetchedAt) < MODEL_CACHE_TTL_MS) {
+            return openRouterCatalog.filter { it.freeTierStatus == FreeTierStatus.VERIFIED_FREE }.map { it.toFreeModelOption() }
+        }
+        return try {
+            val discovery = ProviderApiClients.discoverModels(AiProviderId.OPENROUTER, "", keyStore)
+            if (discovery.succeeded && discovery.models.isNotEmpty()) {
+                openRouterCatalog = discovery.models
+                openRouterCatalogFetchedAt = now
+                openRouterCatalogVerifiedLive = true
+            }
+            openRouterCatalog.filter { it.freeTierStatus == FreeTierStatus.VERIFIED_FREE }.map { it.toFreeModelOption() }
+        } catch (_: Exception) {
+            openRouterCatalog.filter { it.freeTierStatus == FreeTierStatus.VERIFIED_FREE }.map { it.toFreeModelOption() }
+        }
+    }
+
+    internal fun verifyModelIsZeroCost(provider: AiProviderId, modelId: String, freeOnlyMode: Boolean = true): Boolean {
+        val trimmed = modelId.trim()
+        if (trimmed.isEmpty()) return false
+        return when (provider) {
+            AiProviderId.WOLFRAM_ALPHA -> true
+            AiProviderId.GEMINI, AiProviderId.GROQ -> {
+                // Gemini & Groq endpoints do not expose per-account billing status.
+                // Never falsely block live-discovered models; free-tier verification status is surfaced honestly as UNVERIFIED.
+                true
+            }
+            AiProviderId.OPENROUTER -> {
+                val now = System.currentTimeMillis()
+                if (!openRouterCatalogVerifiedLive || (now - openRouterCatalogFetchedAt) >= MODEL_CACHE_TTL_MS) {
+                    refreshOpenRouterFreeCatalog(forceRefresh = !openRouterCatalogVerifiedLive)
+                }
+                if (openRouterCatalogVerifiedLive) {
+                    val found = openRouterCatalog.firstOrNull { it.id == trimmed } ?: return false
+                    when (found.freeTierStatus) {
+                        FreeTierStatus.VERIFIED_FREE -> true
+                        FreeTierStatus.PAID -> false
+                        FreeTierStatus.UNVERIFIED -> !freeOnlyMode
+                    }
+                } else {
+                    // Fail closed if catalog cannot be verified live
+                    trimmed.endsWith(":free", ignoreCase = true) &&
+                        FreeProviderCatalog.openRouterDefaultFreeModels.any { it.id == trimmed }
+                }
+            }
+        }
+    }
+
+    /**
+     * Online Math Verification with safe fallback across configured Wolfram|Alpha and AI keys.
      */
     internal fun verifyMathOrScience(
         question: String,
         classified: ClassifiedQuestion,
         settings: AppSettings
     ): MathSolveResult? {
-        val now = System.currentTimeMillis()
-        if (settings.wolframEnabled && keyStore.hasKey(AiProviderId.WOLFRAM_ALPHA)) {
-            val rt = healthMap[AiProviderId.WOLFRAM_ALPHA]
-            val canUseWolfram = (rt?.cooldownUntilMillis == null || rt.cooldownUntilMillis <= now) &&
-                rt?.health != ProviderHealthStatus.INVALID_KEY
-            if (canUseWolfram) {
-                return queryWolframShortAnswer(question, classified, settings)
-            }
-        }
-        val aiProvider = getNextEligibleAiProvider(settings) ?: return null
-        return queryAiProvider(
-            provider = aiProvider,
+        if (settings.offlineOnlyMode) return null
+        val candidates = buildCandidateKeyList(settings, includeWolfram = true)
+        if (candidates.isEmpty()) return null
+        return executeWithFallback(
+            candidates = candidates,
             question = question,
             classified = classified,
             settings = settings,
             source = ProblemSource.MANUAL,
             confidence = null,
-            mathVerificationOnly = true
+            mathVerificationOnly = true,
+            rawOverride = question
         )
     }
 
     /**
-     * Queries at most ONE configured & healthy AI provider for non-math / general questions.
-     * Enforces free-model verification before making any completion call.
+     * Queries configured & healthy AI provider(s) for non-math questions.
+     * Tries preferred provider & key first, then other valid keys of the same provider,
+     * then other configured providers if [AppSettings.autoFallbackEnabled] is true.
      */
     internal fun queryPrimaryConfiguredAi(
         rawInput: String,
@@ -156,9 +429,11 @@ class AiProviderManager(private val keyStore: SecureKeyStore) {
         source: ProblemSource,
         confidence: Float?
     ): MathSolveResult? {
-        val provider = getNextEligibleAiProvider(settings) ?: return null
-        return queryAiProvider(
-            provider = provider,
+        if (settings.offlineOnlyMode) return null
+        val candidates = buildCandidateKeyList(settings, includeWolfram = false)
+        if (candidates.isEmpty()) return null
+        return executeWithFallback(
+            candidates = candidates,
             question = classified.cleanedQuestion,
             classified = classified,
             settings = settings,
@@ -169,332 +444,650 @@ class AiProviderManager(private val keyStore: SecureKeyStore) {
         )
     }
 
-    fun testConnection(provider: AiProviderId, settings: AppSettings): ProviderUiState {
-        val key = keyStore.getKey(provider)
-        if (key.isNullOrBlank()) {
-            updateHealth(provider, ProviderHealthStatus.UNCONFIGURED, "Enter and save an API key first.")
-            refreshStates(settings)
-            return _providerStates.value.first { it.id == provider }
-        }
-        val dummyClassified = SubjectClassifier.classify("What is 2 + 2?", SubjectCategory.MATHEMATICS)
-        val res = when (provider) {
-            AiProviderId.WOLFRAM_ALPHA -> queryWolframShortAnswer("2+2", dummyClassified, settings)
-            AiProviderId.GEMINI, AiProviderId.GROQ, AiProviderId.OPENROUTER -> {
-                if (provider == AiProviderId.OPENROUTER) {
-                    refreshOpenRouterFreeCatalog(forceRefresh = true)
-                }
-                queryAiProvider(
-                    provider = provider,
-                    question = "Reply with only 4: What is 2+2?",
-                    classified = dummyClassified,
-                    settings = settings,
-                    source = ProblemSource.MANUAL,
-                    confidence = null,
-                    mathVerificationOnly = true
-                )
-            }
-        }
-        if (res is MathSolveResult.Failure) {
-            // Ensure health reflects failure cleanly
-            val cur = healthMap[provider]
-            if (cur == null || cur.health == ProviderHealthStatus.READY || cur.health == ProviderHealthStatus.HEALTHY) {
-                updateHealth(provider, mapErrorTypeToHealth(res.errorType), res.reason)
-            }
-        }
-        refreshStates(settings)
-        return _providerStates.value.first { it.id == provider }
-    }
-
-    fun refreshOpenRouterFreeCatalog(forceRefresh: Boolean = false): List<FreeModelOption> {
-        val now = System.currentTimeMillis()
-        if (!forceRefresh && openRouterCatalogVerifiedLive && (now - openRouterCatalogFetchedAt) < 10 * 60_000L) {
-            return openRouterFreeCatalog
-        }
-        return try {
-            val resp = HttpClientGateway.get("https://openrouter.ai/api/v1/models")
-            if (resp.statusCode !in 200..299) return openRouterFreeCatalog
-            val data = JSONObject(resp.body).optJSONArray("data") ?: return openRouterFreeCatalog
-            val verifiedFree = mutableListOf<FreeModelOption>()
-            for (i in 0 until data.length()) {
-                val obj = data.optJSONObject(i) ?: continue
-                val id = obj.optString("id").trim()
-                val name = obj.optString("name").ifBlank { id }
-                val pricing = obj.optJSONObject("pricing") ?: continue
-                val promptCost = pricing.optString("prompt").toDoubleOrNull() ?: continue
-                val completionCost = pricing.optString("completion").toDoubleOrNull() ?: continue
-                val requestCost = pricing.optString("request", "0").toDoubleOrNull() ?: 0.0
-                // Strictly $0 prompt AND $0 completion AND $0 request
-                if (promptCost == 0.0 && completionCost == 0.0 && requestCost == 0.0 && id.isNotBlank()) {
-                    verifiedFree.add(
-                        FreeModelOption(
-                            id = id,
-                            displayName = "$name (:free verified)",
-                            isVerifiedFree = true,
-                            note = "Verified $0 prompt & $0 completion"
-                        )
-                    )
-                }
-            }
-            openRouterFreeCatalog = verifiedFree.take(25)
-            openRouterCatalogFetchedAt = now
-            openRouterCatalogVerifiedLive = true
-            openRouterFreeCatalog
-        } catch (_: Exception) {
-            openRouterFreeCatalog
-        }
-    }
-
-    internal fun verifyModelIsZeroCost(provider: AiProviderId, modelId: String): Boolean {
-        val trimmed = modelId.trim()
-        if (trimmed.isEmpty()) return false
-        return when (provider) {
-            AiProviderId.WOLFRAM_ALPHA -> true
-            AiProviderId.GEMINI -> FreeProviderCatalog.geminiFreeModels.any { it.id == trimmed && it.isVerifiedFree }
-            AiProviderId.GROQ -> FreeProviderCatalog.groqFreeModels.any { it.id == trimmed && it.isVerifiedFree }
-            AiProviderId.OPENROUTER -> {
-                if (!trimmed.endsWith(":free", ignoreCase = true) && !openRouterCatalogVerifiedLive) {
-                    // Fetch live OpenRouter catalog to check pricing before allowing non-:free or verifying :free
-                    refreshOpenRouterFreeCatalog(forceRefresh = true)
-                } else if (!openRouterCatalogVerifiedLive) {
-                    refreshOpenRouterFreeCatalog(forceRefresh = false)
-                }
-                if (openRouterCatalogVerifiedLive) {
-                    openRouterFreeCatalog.any { it.id == trimmed && it.isVerifiedFree }
-                } else {
-                    // Fail closed unless it is in the verified default :free list AND explicitly ends with :free
-                    trimmed.endsWith(":free") &&
-                        FreeProviderCatalog.openRouterDefaultFreeModels.any { it.id == trimmed }
-                }
-            }
-        }
-    }
-
-    private fun queryWolframShortAnswer(
-        question: String,
-        classified: ClassifiedQuestion,
-        settings: AppSettings
-    ): MathSolveResult {
-        val key = keyStore.getKey(AiProviderId.WOLFRAM_ALPHA)
-            ?: return providerFailure(question, classified, QuizErrorType.MISSING_API_KEY, "Wolfram|Alpha AppID is not configured.")
-        val encodedQ = URLEncoder.encode(question, "UTF-8")
-        val encodedApp = URLEncoder.encode(key, "UTF-8")
-        val url = "https://api.wolframalpha.com/v1/result?appid=$encodedApp&i=$encodedQ"
-        val resp = HttpClientGateway.get(url)
-        return when (resp.statusCode) {
-            in 200..299 -> {
-                val ans = resp.body.trim()
-                if (ans.isBlank()) {
-                    providerFailure(question, classified, QuizErrorType.NO_RELIABLE_ANSWER, "Wolfram|Alpha returned an empty response.")
-                } else {
-                    updateHealth(AiProviderId.WOLFRAM_ALPHA, ProviderHealthStatus.HEALTHY, "Verified response received", extractQuotaSummary(resp.headers))
-                    MathSolveResult.Success(
-                        rawInput = question,
-                        interpretedExpression = question,
-                        answer = ans,
-                        steps = listOf("Verified via Wolfram|Alpha Short Answers API"),
-                        subject = classified.subject,
-                        questionType = classified.questionType,
-                        explanation = "Wolfram|Alpha computation: $ans",
-                        sources = listOf(SourceReference("Wolfram|Alpha Computation", "https://www.wolframalpha.com/", "Wolfram|Alpha")),
-                        isOnlineResult = true,
-                        verificationStatus = VerificationStatus.ONLINE_AI_ASSISTED,
-                        providerUsed = AiProviderId.WOLFRAM_ALPHA.displayName
-                    )
-                }
-            }
-            401, 403 -> {
-                updateHealth(AiProviderId.WOLFRAM_ALPHA, ProviderHealthStatus.INVALID_KEY, "Invalid Wolfram|Alpha AppID (HTTP ${resp.statusCode})")
-                providerFailure(question, classified, QuizErrorType.INVALID_API_KEY, "Wolfram|Alpha AppID was rejected (HTTP ${resp.statusCode}).")
-            }
-            429 -> handleRateLimitResponse(AiProviderId.WOLFRAM_ALPHA, question, classified, resp)
-            501 -> providerFailure(question, classified, QuizErrorType.NO_RELIABLE_ANSWER, "Wolfram|Alpha could not interpret this query.")
-            else -> handleOtherHttpFailure(AiProviderId.WOLFRAM_ALPHA, question, classified, resp)
-        }
-    }
-
-    private fun queryAiProvider(
-        provider: AiProviderId,
+    private fun executeWithFallback(
+        candidates: List<StoredApiKeyMeta>,
         question: String,
         classified: ClassifiedQuestion,
         settings: AppSettings,
         source: ProblemSource,
         confidence: Float?,
         mathVerificationOnly: Boolean,
-        rawOverride: String = question
-    ): MathSolveResult {
-        val apiKey = keyStore.getKey(provider)
-            ?: return providerFailure(rawOverride, classified, QuizErrorType.MISSING_API_KEY, "${provider.displayName} API key is missing.")
+        rawOverride: String
+    ): MathSolveResult? {
+        var lastFailure: MathSolveResult.Failure? = null
+        val maxAttempts = candidates.size.coerceAtMost(MAX_FALLBACK_ATTEMPTS)
 
-        val model = selectedModelFor(provider, settings)
-        // Strictly block paid / unverified models BEFORE any paid usage happens
-        if (!verifyModelIsZeroCost(provider, model)) {
-            val msg = "Blocked paid or unverified model \"$model\" on ${provider.displayName} to protect you from charges."
-            updateHealth(provider, ProviderHealthStatus.PAID_MODEL_BLOCKED, msg)
+        for (i in 0 until maxAttempts) {
+            val meta = candidates[i]
+            val result = querySingleKey(
+                meta = meta,
+                question = question,
+                classified = classified,
+                settings = settings,
+                source = source,
+                confidence = confidence,
+                mathVerificationOnly = mathVerificationOnly,
+                rawOverride = rawOverride
+            )
+            if (result is MathSolveResult.Success) {
+                return result
+            }
+            val fail = result as MathSolveResult.Failure
+            lastFailure = fail
+            // Never endlessly retry; advance only when another eligible candidate exists and error is recoverable
+            val errCode = keyHealthMap[meta.id]?.errorCode
+            val canFallback = errCode in RECOVERABLE_FALLBACK_CODES ||
+                fail.errorType == QuizErrorType.MODEL_UNAVAILABLE ||
+                fail.errorType == QuizErrorType.PAID_MODEL_BLOCKED ||
+                fail.errorType == QuizErrorType.FREE_QUOTA_EXHAUSTED ||
+                fail.errorType == QuizErrorType.RATE_LIMIT_EXCEEDED ||
+                fail.errorType == QuizErrorType.PROVIDER_UNAVAILABLE ||
+                fail.errorType == QuizErrorType.NO_INTERNET ||
+                fail.errorType == QuizErrorType.INVALID_API_KEY
+            if (!canFallback) break
+        }
+        return lastFailure
+    }
+
+    private fun querySingleKey(
+        meta: StoredApiKeyMeta,
+        question: String,
+        classified: ClassifiedQuestion,
+        settings: AppSettings,
+        source: ProblemSource,
+        confidence: Float?,
+        mathVerificationOnly: Boolean,
+        rawOverride: String
+    ): MathSolveResult {
+        val apiKey = keyStore.getKeyById(meta.id)
+            ?: return providerFailure(rawOverride, classified, QuizErrorType.MISSING_API_KEY, "${meta.label} secret is missing.")
+
+        val model = meta.selectedModel.ifBlank { selectedModelFor(meta.provider, settings) }
+
+        if (meta.provider != AiProviderId.WOLFRAM_ALPHA && !verifyModelIsZeroCost(meta.provider, model, settings.freeOnlyMode)) {
+            val msg = "Blocked paid or unverified model \"$model\" on ${meta.provider.displayName} (${meta.label}) for free-tier safety."
+            updateKeyRuntime(meta.id) { prev ->
+                prev.copy(
+                    healthStatus = ApiKeyHealthStatus.ACCESS_RESTRICTED,
+                    errorCode = ApiErrorCode.BILLING_OR_ACCESS_RESTRICTION,
+                    lastCheckedAtMillis = System.currentTimeMillis(),
+                    lastError = keyStore.redactSecrets(msg)
+                )
+            }
             return providerFailure(rawOverride, classified, QuizErrorType.PAID_MODEL_BLOCKED, msg)
         }
 
-        val prompt = buildStrictEducationalPrompt(question, classified, mathVerificationOnly)
-
-        val resp = when (provider) {
-            AiProviderId.GEMINI -> {
-                val url = "https://generativelanguage.googleapis.com/v1beta/models/${URLEncoder.encode(model, "UTF-8")}:generateContent?key=${URLEncoder.encode(apiKey, "UTF-8")}"
-                val payload = JSONObject().apply {
-                    put("contents", JSONArray().put(
-                        JSONObject().put("parts", JSONArray().put(JSONObject().put("text", prompt)))
-                    ))
-                    put("generationConfig", JSONObject().apply {
-                        put("temperature", 0.1)
-                        put("maxOutputTokens", 280)
-                    })
-                }.toString()
-                HttpClientGateway.postJson(url, payload)
-            }
-            AiProviderId.GROQ -> {
-                val payload = buildOpenAiStylePayload(model, prompt)
-                HttpClientGateway.postJson(
-                    url = "https://api.groq.com/openai/v1/chat/completions",
-                    jsonBody = payload,
-                    headers = mapOf("Authorization" to "Bearer $apiKey")
+        // Check cached model list for unsupported generation capability (Gemini/Groq)
+        val cachedModels = keyHealthMap[meta.id]?.discoveredModels.orEmpty()
+        val matchedDiscovered = cachedModels.firstOrNull { it.id == model }
+        if (meta.provider != AiProviderId.WOLFRAM_ALPHA && matchedDiscovered != null && !matchedDiscovered.supportsGeneration) {
+            val msg = "Model \"$model\" on ${meta.label} does not support text generation."
+            updateKeyRuntime(meta.id) { prev ->
+                prev.copy(
+                    healthStatus = ApiKeyHealthStatus.MODEL_UNAVAILABLE,
+                    errorCode = ApiErrorCode.UNSUPPORTED_METHOD,
+                    generationTestResult = msg,
+                    generationTestPassed = false,
+                    lastCheckedAtMillis = System.currentTimeMillis(),
+                    lastError = keyStore.redactSecrets(msg)
                 )
+            }
+            return providerFailure(rawOverride, classified, QuizErrorType.MODEL_UNAVAILABLE, msg)
+        }
+
+        val prompt = if (meta.provider == AiProviderId.WOLFRAM_ALPHA) {
+            question
+        } else {
+            buildStrictEducationalPrompt(question, classified, mathVerificationOnly)
+        }
+
+        val resp = ProviderApiClients.executeGeneration(
+            provider = meta.provider,
+            apiKey = apiKey,
+            model = model,
+            prompt = prompt
+        )
+        val now = System.currentTimeMillis()
+        if (resp.statusCode in 200..299) {
+            val parsedText = ProviderApiClients.extractAnswerText(meta.provider, resp.body)
+            val quotaInfo = ProviderApiClients.extractQuotaSummary(resp.headers)
+            if (parsedText.isNullOrBlank()) {
+                return providerFailure(rawOverride, classified, QuizErrorType.NO_RELIABLE_ANSWER, "${meta.provider.displayName} (${meta.label}) returned an empty response.")
+            }
+            val prevTier = keyHealthMap[meta.id]?.freeTierStatus ?: FreeTierStatus.UNVERIFIED
+            val resolvedTier = if (meta.provider == AiProviderId.OPENROUTER && openRouterCatalogVerifiedLive) {
+                openRouterCatalog.firstOrNull { it.id == model }?.freeTierStatus ?: prevTier
+            } else {
+                prevTier
+            }
+            updateKeyRuntime(meta.id) { prev ->
+                prev.copy(
+                    isKeyValid = true,
+                    validationStatus = "Valid",
+                    connectionStatus = "Connected",
+                    healthStatus = ApiKeyHealthStatus.WORKING,
+                    errorCode = ApiErrorCode.SUCCESS,
+                    freeTierStatus = resolvedTier,
+                    generationTestResult = "OK ($model)",
+                    generationTestPassed = true,
+                    quotaSummary = quotaInfo ?: prev.quotaSummary,
+                    lastCheckedAtMillis = now,
+                    lastSuccessfulCheckAtMillis = now,
+                    lastError = null,
+                    cooldownUntilMillis = null
+                )
+            }
+            val displayProvider = if (meta.provider == AiProviderId.WOLFRAM_ALPHA) {
+                "${meta.provider.displayName} [${meta.label}]"
+            } else {
+                "${meta.provider.displayName} [${meta.label}] ($model)"
+            }
+            return if (meta.provider == AiProviderId.WOLFRAM_ALPHA) {
+                MathSolveResult.Success(
+                    rawInput = rawOverride,
+                    interpretedExpression = question,
+                    answer = parsedText,
+                    steps = listOf("Verified via Wolfram|Alpha Short Answers API (${meta.label})"),
+                    subject = classified.subject,
+                    questionType = classified.questionType,
+                    explanation = "Wolfram|Alpha computation: $parsedText",
+                    sources = listOf(SourceReference("Wolfram|Alpha Computation", "https://www.wolframalpha.com/", "Wolfram|Alpha")),
+                    isOnlineResult = true,
+                    verificationStatus = VerificationStatus.ONLINE_AI_ASSISTED,
+                    providerUsed = displayProvider
+                )
+            } else {
+                parseStructuredAiReply(
+                    rawInput = rawOverride,
+                    classified = classified,
+                    rawReply = parsedText,
+                    providerName = displayProvider,
+                    source = source,
+                    confidence = confidence
+                )
+            }
+        }
+
+        if (meta.provider == AiProviderId.WOLFRAM_ALPHA && resp.statusCode == 501) {
+            return providerFailure(rawOverride, classified, QuizErrorType.NO_RELIABLE_ANSWER, "Wolfram|Alpha could not interpret this query.")
+        }
+
+        val err = ProviderApiClients.classifyHttpError(meta.provider, resp, keyStore)
+        val cooldownUntil = when (err.errorCode) {
+            ApiErrorCode.RATE_LIMITED -> now + (err.retryAfterSeconds?.coerceIn(30L, 3600L) ?: 60L) * 1000L
+            ApiErrorCode.QUOTA_EXCEEDED -> now + (err.retryAfterSeconds?.coerceIn(60L, 3600L) ?: 600L) * 1000L
+            else -> null
+        }
+        updateKeyRuntime(meta.id) { prev ->
+            // Preserve valid key status when error is model-specific, rate-limited, quota, or transient server error
+            val keyValidAfter = when (err.errorCode) {
+                ApiErrorCode.INVALID_API_KEY -> false
+                ApiErrorCode.MODEL_NOT_FOUND,
+                ApiErrorCode.UNSUPPORTED_METHOD,
+                ApiErrorCode.RATE_LIMITED,
+                ApiErrorCode.QUOTA_EXCEEDED -> prev.isKeyValid
+                else -> prev.isKeyValid
+            }
+            val valLabel = when {
+                err.errorCode == ApiErrorCode.INVALID_API_KEY -> "Invalid key"
+                keyValidAfter == true -> "Valid"
+                else -> prev.validationStatus
+            }
+            prev.copy(
+                healthStatus = err.healthStatus,
+                isKeyValid = keyValidAfter,
+                validationStatus = valLabel,
+                connectionStatus = if (err.errorCode == ApiErrorCode.NETWORK_ERROR) "Network error" else "Connected",
+                errorCode = err.errorCode,
+                generationTestResult = "Failed: ${err.healthStatus.label}",
+                generationTestPassed = false,
+                quotaSummary = err.quotaSummary ?: prev.quotaSummary,
+                lastCheckedAtMillis = now,
+                lastError = err.message,
+                cooldownUntilMillis = cooldownUntil ?: prev.cooldownUntilMillis
+            )
+        }
+        return providerFailure(rawOverride, classified, err.quizErrorType, err.message)
+    }
+
+    private fun runSingleKeyCheck(
+        meta: StoredApiKeyMeta,
+        settings: AppSettings,
+        forceModelRefresh: Boolean,
+        runGenerationTest: Boolean
+    ): ApiKeyUiState? {
+        if (!markCheckStarted(meta.id, settings)) return getKeyUiState(meta.id, settings)
+        return try {
+            runSingleKeyCheckSync(meta, settings, forceModelRefresh, runGenerationTest)
+        } finally {
+            markCheckFinished(meta.id, settings)
+        }
+    }
+
+    private fun runSingleKeyCheckSync(
+        meta: StoredApiKeyMeta,
+        settings: AppSettings,
+        forceModelRefresh: Boolean,
+        runGenerationTest: Boolean
+    ): ApiKeyUiState? {
+        val now = System.currentTimeMillis()
+        val apiKey = keyStore.getKeyById(meta.id)
+        if (apiKey.isNullOrBlank()) {
+            setKeyHealth(
+                meta.id,
+                RuntimeKeyHealth(
+                    healthStatus = ApiKeyHealthStatus.INVALID_KEY,
+                    validationStatus = "Missing secret",
+                    isKeyValid = false,
+                    connectionStatus = "Disconnected",
+                    errorCode = ApiErrorCode.INVALID_API_KEY,
+                    generationTestResult = "Skipped",
+                    generationTestPassed = false,
+                    lastCheckedAtMillis = now,
+                    lastError = "Saved secret is unavailable. Re-enter this key."
+                )
+            )
+            return getKeyUiState(meta.id, settings)
+        }
+
+        val prev = keyHealthMap[meta.id] ?: RuntimeKeyHealth()
+        val model = meta.selectedModel.ifBlank { selectedModelFor(meta.provider, settings) }
+
+        // Step 1: Validate key & discover models independently using official endpoint
+        val needsDiscovery = forceModelRefresh ||
+            !prev.modelsFetchedLive ||
+            (now - prev.modelsFetchedAtMillis) >= MODEL_CACHE_TTL_MS
+
+        var discovered = prev.discoveredModels
+        var fetchedLive = prev.modelsFetchedLive
+        var fetchedAt = prev.modelsFetchedAtMillis
+        var keyValid = false
+        var validationText = "Not tested"
+        var freeTier = prev.freeTierStatus
+        var quota = prev.quotaSummary
+        var lastSuccess = prev.lastSuccessfulCheckAtMillis
+
+        when (meta.provider) {
+            AiProviderId.GEMINI, AiProviderId.GROQ -> {
+                val discovery = if (needsDiscovery) {
+                    ProviderApiClients.discoverModels(meta.provider, apiKey, keyStore)
+                } else {
+                    ModelDiscoveryOutcome(succeeded = true, models = discovered, quotaSummary = quota)
+                }
+                if (!discovery.succeeded) {
+                    val err = discovery.error!!
+                    setKeyHealth(
+                        meta.id,
+                        prev.copy(
+                            healthStatus = err.healthStatus,
+                            isKeyValid = if (err.errorCode == ApiErrorCode.INVALID_API_KEY) false else prev.isKeyValid,
+                            validationStatus = if (err.errorCode == ApiErrorCode.INVALID_API_KEY) "Invalid key" else err.healthStatus.label,
+                            connectionStatus = if (err.errorCode == ApiErrorCode.NETWORK_ERROR) "Network error" else "Error",
+                            errorCode = err.errorCode,
+                            generationTestResult = "Skipped (${err.healthStatus.label})",
+                            generationTestPassed = false,
+                            quotaSummary = err.quotaSummary ?: quota,
+                            lastCheckedAtMillis = now,
+                            lastError = err.message,
+                            cooldownUntilMillis = when (err.errorCode) {
+                                ApiErrorCode.RATE_LIMITED -> now + (err.retryAfterSeconds?.coerceIn(30L, 3600L) ?: 60L) * 1000L
+                                ApiErrorCode.QUOTA_EXCEEDED -> now + (err.retryAfterSeconds?.coerceIn(60L, 3600L) ?: 600L) * 1000L
+                                else -> prev.cooldownUntilMillis
+                            }
+                        )
+                    )
+                    return getKeyUiState(meta.id, settings)
+                }
+                keyValid = true
+                discovered = discovery.models
+                fetchedLive = true
+                fetchedAt = now
+                freeTier = FreeTierStatus.UNVERIFIED
+                quota = discovery.quotaSummary ?: quota
+                val genCount = discovered.count { it.supportsGeneration }
+                validationText = "Valid ($genCount gen models)"
+                lastSuccess = now
             }
             AiProviderId.OPENROUTER -> {
-                val payload = buildOpenAiStylePayload(model, prompt)
-                HttpClientGateway.postJson(
-                    url = "https://openrouter.ai/api/v1/chat/completions",
-                    jsonBody = payload,
-                    headers = mapOf(
-                        "Authorization" to "Bearer $apiKey",
-                        "HTTP-Referer" to "https://quizpilot.app",
-                        "X-Title" to "QuizPilot Android"
+                val valOutcome = ProviderApiClients.validateKey(AiProviderId.OPENROUTER, apiKey, keyStore)
+                if (!valOutcome.isValid) {
+                    val err = valOutcome.error!!
+                    setKeyHealth(
+                        meta.id,
+                        prev.copy(
+                            healthStatus = err.healthStatus,
+                            isKeyValid = if (err.errorCode == ApiErrorCode.INVALID_API_KEY) false else prev.isKeyValid,
+                            validationStatus = if (err.errorCode == ApiErrorCode.INVALID_API_KEY) "Invalid key" else err.healthStatus.label,
+                            connectionStatus = if (err.errorCode == ApiErrorCode.NETWORK_ERROR) "Network error" else "Error",
+                            errorCode = err.errorCode,
+                            generationTestResult = "Skipped (${err.healthStatus.label})",
+                            generationTestPassed = false,
+                            quotaSummary = err.quotaSummary ?: quota,
+                            lastCheckedAtMillis = now,
+                            lastError = err.message
+                        )
+                    )
+                    return getKeyUiState(meta.id, settings)
+                }
+                keyValid = true
+                freeTier = valOutcome.freeTierStatus
+                quota = valOutcome.quotaSummary ?: quota
+                validationText = "Valid"
+                lastSuccess = now
+
+                val catFresh = openRouterCatalogVerifiedLive && (now - openRouterCatalogFetchedAt) < MODEL_CACHE_TTL_MS && !forceModelRefresh
+                if (!catFresh) {
+                    val disc = ProviderApiClients.discoverModels(AiProviderId.OPENROUTER, apiKey, keyStore)
+                    if (disc.succeeded && disc.models.isNotEmpty()) {
+                        openRouterCatalog = disc.models
+                        openRouterCatalogFetchedAt = now
+                        openRouterCatalogVerifiedLive = true
+                        discovered = disc.models
+                        fetchedLive = true
+                        fetchedAt = now
+                    }
+                } else {
+                    discovered = openRouterCatalog
+                    fetchedLive = true
+                    fetchedAt = openRouterCatalogFetchedAt
+                }
+            }
+            AiProviderId.WOLFRAM_ALPHA -> {
+                val valOutcome = ProviderApiClients.validateKey(AiProviderId.WOLFRAM_ALPHA, apiKey, keyStore)
+                if (!valOutcome.isValid) {
+                    val err = valOutcome.error!!
+                    setKeyHealth(
+                        meta.id,
+                        prev.copy(
+                            healthStatus = err.healthStatus,
+                            isKeyValid = if (err.errorCode == ApiErrorCode.INVALID_API_KEY) false else prev.isKeyValid,
+                            validationStatus = if (err.errorCode == ApiErrorCode.INVALID_API_KEY) "Invalid key" else err.healthStatus.label,
+                            connectionStatus = if (err.errorCode == ApiErrorCode.NETWORK_ERROR) "Network error" else "Error",
+                            errorCode = err.errorCode,
+                            generationTestResult = "Failed: ${err.healthStatus.label}",
+                            generationTestPassed = false,
+                            quotaSummary = err.quotaSummary ?: quota,
+                            lastCheckedAtMillis = now,
+                            lastError = err.message
+                        )
+                    )
+                    return getKeyUiState(meta.id, settings)
+                }
+                setKeyHealth(
+                    meta.id,
+                    prev.copy(
+                        healthStatus = ApiKeyHealthStatus.WORKING,
+                        isKeyValid = true,
+                        validationStatus = "Valid",
+                        connectionStatus = "Connected",
+                        errorCode = ApiErrorCode.SUCCESS,
+                        generationTestResult = "Passed (2+2)",
+                        generationTestPassed = true,
+                        freeTierStatus = valOutcome.freeTierStatus,
+                        quotaSummary = valOutcome.quotaSummary ?: quota,
+                        lastCheckedAtMillis = now,
+                        lastSuccessfulCheckAtMillis = now,
+                        lastError = null,
+                        cooldownUntilMillis = null,
+                        discoveredModels = FreeProviderCatalog.defaultDiscoveredModelsFor(AiProviderId.WOLFRAM_ALPHA),
+                        modelsFetchedAtMillis = now,
+                        modelsFetchedLive = true
                     )
                 )
+                return getKeyUiState(meta.id, settings)
             }
-            AiProviderId.WOLFRAM_ALPHA -> return queryWolframShortAnswer(question, classified, settings)
         }
 
-        return when (resp.statusCode) {
-            in 200..299 -> {
-                val parsedText = extractProviderAnswerText(provider, resp.body)
-                val quotaInfo = extractQuotaSummary(resp.headers)
-                if (parsedText.isNullOrBlank()) {
-                    providerFailure(rawOverride, classified, QuizErrorType.NO_RELIABLE_ANSWER, "${provider.displayName} returned an empty response.")
+        // Step 2: Independently verify selected model availability & free-tier rules
+        val matchedModel = discovered.firstOrNull { it.id == model }
+        if (discovered.isNotEmpty() && matchedModel == null) {
+            setKeyHealth(
+                meta.id,
+                prev.copy(
+                    healthStatus = ApiKeyHealthStatus.MODEL_UNAVAILABLE,
+                    isKeyValid = keyValid,
+                    validationStatus = validationText,
+                    connectionStatus = "Connected",
+                    errorCode = ApiErrorCode.MODEL_NOT_FOUND,
+                    generationTestResult = "Model \"$model\" not available on this key",
+                    generationTestPassed = false,
+                    freeTierStatus = freeTier,
+                    quotaSummary = quota,
+                    lastCheckedAtMillis = now,
+                    lastSuccessfulCheckAtMillis = lastSuccess,
+                    lastError = "Key is valid, but model \"$model\" was not found in the provider's model list.",
+                    discoveredModels = discovered,
+                    modelsFetchedAtMillis = fetchedAt,
+                    modelsFetchedLive = fetchedLive
+                )
+            )
+            return getKeyUiState(meta.id, settings)
+        }
+        if (matchedModel != null && !matchedModel.supportsGeneration) {
+            setKeyHealth(
+                meta.id,
+                prev.copy(
+                    healthStatus = ApiKeyHealthStatus.MODEL_UNAVAILABLE,
+                    isKeyValid = keyValid,
+                    validationStatus = validationText,
+                    connectionStatus = "Connected",
+                    errorCode = ApiErrorCode.UNSUPPORTED_METHOD,
+                    generationTestResult = "Unsupported for text generation",
+                    generationTestPassed = false,
+                    freeTierStatus = freeTier,
+                    quotaSummary = quota,
+                    lastCheckedAtMillis = now,
+                    lastSuccessfulCheckAtMillis = lastSuccess,
+                    lastError = "Key is valid, but \"$model\" does not support text generation.",
+                    discoveredModels = discovered,
+                    modelsFetchedAtMillis = fetchedAt,
+                    modelsFetchedLive = fetchedLive
+                )
+            )
+            return getKeyUiState(meta.id, settings)
+        }
+
+        if (meta.provider == AiProviderId.OPENROUTER && matchedModel != null) {
+            if (matchedModel.freeTierStatus == FreeTierStatus.PAID ||
+                (settings.freeOnlyMode && matchedModel.freeTierStatus == FreeTierStatus.UNVERIFIED)
+            ) {
+                val msg = if (matchedModel.freeTierStatus == FreeTierStatus.PAID) {
+                    "Key is valid, but \"$model\" is a paid model and is blocked."
                 } else {
-                    updateHealth(provider, ProviderHealthStatus.HEALTHY, "Model $model OK", quotaInfo)
-                    parseStructuredAiReply(
-                        rawInput = rawOverride,
-                        classified = classified,
-                        rawReply = parsedText,
-                        providerName = "${provider.displayName} ($model)",
-                        source = source,
-                        confidence = confidence
+                    "Key is valid, but pricing for \"$model\" is unverified (blocked in Free-Only mode)."
+                }
+                setKeyHealth(
+                    meta.id,
+                    prev.copy(
+                        healthStatus = ApiKeyHealthStatus.FREE_TIER_UNVERIFIED,
+                        isKeyValid = keyValid,
+                        validationStatus = validationText,
+                        connectionStatus = "Connected",
+                        errorCode = ApiErrorCode.BILLING_OR_ACCESS_RESTRICTION,
+                        generationTestResult = "Blocked (Free-Only protection)",
+                        generationTestPassed = false,
+                        freeTierStatus = matchedModel.freeTierStatus,
+                        quotaSummary = quota,
+                        lastCheckedAtMillis = now,
+                        lastSuccessfulCheckAtMillis = lastSuccess,
+                        lastError = msg,
+                        discoveredModels = discovered,
+                        modelsFetchedAtMillis = fetchedAt,
+                        modelsFetchedLive = fetchedLive
                     )
+                )
+                return getKeyUiState(meta.id, settings)
+            }
+            freeTier = matchedModel.freeTierStatus
+        }
+
+        if (!runGenerationTest) {
+            setKeyHealth(
+                meta.id,
+                prev.copy(
+                    healthStatus = if (freeTier == FreeTierStatus.VERIFIED_FREE) ApiKeyHealthStatus.WORKING else ApiKeyHealthStatus.FREE_TIER_UNVERIFIED,
+                    isKeyValid = keyValid,
+                    validationStatus = validationText,
+                    connectionStatus = "Connected",
+                    errorCode = ApiErrorCode.SUCCESS,
+                    freeTierStatus = freeTier,
+                    quotaSummary = quota,
+                    lastCheckedAtMillis = now,
+                    lastSuccessfulCheckAtMillis = now,
+                    lastError = null,
+                    discoveredModels = discovered,
+                    modelsFetchedAtMillis = fetchedAt,
+                    modelsFetchedLive = fetchedLive
+                )
+            )
+            return getKeyUiState(meta.id, settings)
+        }
+
+        // Step 3: Minimal generation probe
+        val genResp = ProviderApiClients.executeGeneration(
+            provider = meta.provider,
+            apiKey = apiKey,
+            model = model,
+            prompt = "Reply with only 4: What is 2+2?",
+            maxTokens = 32
+        )
+        val genQuota = ProviderApiClients.extractQuotaSummary(genResp.headers) ?: quota
+        if (genResp.statusCode in 200..299) {
+            val answer = ProviderApiClients.extractAnswerText(meta.provider, genResp.body)
+            val status = ApiKeyHealthStatus.WORKING
+            setKeyHealth(
+                meta.id,
+                prev.copy(
+                    healthStatus = status,
+                    isKeyValid = true,
+                    validationStatus = validationText,
+                    connectionStatus = "Connected",
+                    errorCode = ApiErrorCode.SUCCESS,
+                    generationTestResult = if (!answer.isNullOrBlank()) "Passed ($model)" else "Connected (empty reply)",
+                    generationTestPassed = !answer.isNullOrBlank(),
+                    freeTierStatus = freeTier,
+                    quotaSummary = genQuota,
+                    lastCheckedAtMillis = now,
+                    lastSuccessfulCheckAtMillis = now,
+                    lastError = null,
+                    cooldownUntilMillis = null,
+                    discoveredModels = discovered,
+                    modelsFetchedAtMillis = fetchedAt,
+                    modelsFetchedLive = fetchedLive
+                )
+            )
+        } else {
+            val err = ProviderApiClients.classifyHttpError(meta.provider, genResp, keyStore)
+            val cooldown = when (err.errorCode) {
+                ApiErrorCode.RATE_LIMITED -> now + (err.retryAfterSeconds?.coerceIn(30L, 3600L) ?: 60L) * 1000L
+                ApiErrorCode.QUOTA_EXCEEDED -> now + (err.retryAfterSeconds?.coerceIn(60L, 3600L) ?: 600L) * 1000L
+                else -> prev.cooldownUntilMillis
+            }
+            // Key validation succeeded in Step 1, so preserve `isKeyValid = true` unless provider explicitly rejected the key!
+            setKeyHealth(
+                meta.id,
+                prev.copy(
+                    healthStatus = err.healthStatus,
+                    isKeyValid = if (err.errorCode == ApiErrorCode.INVALID_API_KEY) false else true,
+                    validationStatus = if (err.errorCode == ApiErrorCode.INVALID_API_KEY) "Invalid key" else validationText,
+                    connectionStatus = if (err.errorCode == ApiErrorCode.NETWORK_ERROR) "Network error" else "Connected",
+                    errorCode = err.errorCode,
+                    generationTestResult = "Failed: ${err.healthStatus.label}",
+                    generationTestPassed = false,
+                    freeTierStatus = freeTier,
+                    quotaSummary = err.quotaSummary ?: genQuota,
+                    lastCheckedAtMillis = now,
+                    lastSuccessfulCheckAtMillis = lastSuccess,
+                    lastError = err.message,
+                    cooldownUntilMillis = cooldown,
+                    discoveredModels = discovered,
+                    modelsFetchedAtMillis = fetchedAt,
+                    modelsFetchedLive = fetchedLive
+                )
+            )
+        }
+        return getKeyUiState(meta.id, settings)
+    }
+
+    internal fun buildCandidateKeyList(settings: AppSettings, includeWolfram: Boolean): List<StoredApiKeyMeta> {
+        if (settings.offlineOnlyMode) return emptyList()
+        val ordered = parsePriorityOrder(settings.providerPriorityOrder)
+            .filter { includeWolfram || it != AiProviderId.WOLFRAM_ALPHA }
+            .filter { isEnabled(it, settings) }
+
+        val preferredEnum = AiProviderId.entries.firstOrNull { it.name == settings.preferredProvider }
+        val providerOrder = when {
+            preferredEnum != null && preferredEnum in ordered -> {
+                if (settings.autoFallbackEnabled) {
+                    listOf(preferredEnum) + ordered.filterNot { it == preferredEnum }
+                } else {
+                    listOf(preferredEnum)
                 }
             }
-            401, 403 -> {
-                updateHealth(provider, ProviderHealthStatus.INVALID_KEY, "Invalid API key (HTTP ${resp.statusCode})")
-                providerFailure(rawOverride, classified, QuizErrorType.INVALID_API_KEY, "${provider.displayName} rejected your API key (HTTP ${resp.statusCode}).")
-            }
-            429 -> handleRateLimitResponse(provider, rawOverride, classified, resp)
-            else -> handleOtherHttpFailure(provider, rawOverride, classified, resp)
+            preferredEnum != null && !settings.autoFallbackEnabled -> emptyList()
+            else -> ordered
+        }
+
+        val candidates = mutableListOf<StoredApiKeyMeta>()
+        for (provider in providerOrder) {
+            val eligible = eligibleKeysForProvider(provider)
+            candidates.addAll(eligible)
+            if (!settings.autoFallbackEnabled) break
+        }
+        return candidates
+    }
+
+    private fun eligibleKeysForProvider(provider: AiProviderId): List<StoredApiKeyMeta> {
+        val now = System.currentTimeMillis()
+        val keys = keyStore.listKeys(provider)
+        val sorted = keys.sortedByDescending { it.isPreferred }
+        return sorted.filter { meta ->
+            val rt = keyHealthMap[meta.id] ?: return@filter true
+            if (rt.healthStatus == ApiKeyHealthStatus.INVALID_KEY) return@filter false
+            if (rt.healthStatus == ApiKeyHealthStatus.QUOTA_EXHAUSTED && (rt.cooldownUntilMillis == null || rt.cooldownUntilMillis > now)) return@filter false
+            if (rt.healthStatus == ApiKeyHealthStatus.ACCESS_RESTRICTED && rt.errorCode == ApiErrorCode.BILLING_OR_ACCESS_RESTRICTION) return@filter false
+            if (rt.cooldownUntilMillis != null && rt.cooldownUntilMillis > now) return@filter false
+            true
         }
     }
 
-    private fun handleRateLimitResponse(
-        provider: AiProviderId,
-        rawInput: String,
-        classified: ClassifiedQuestion,
-        resp: HttpResponseData
-    ): MathSolveResult.Failure {
-        val retryAfterSec = resp.header("Retry-After")?.toLongOrNull()
-        val bodyLower = resp.body.lowercase()
-        val isQuota = bodyLower.contains("quota") || bodyLower.contains("resource_exhausted") ||
-            bodyLower.contains("daily limit") || bodyLower.contains("insufficient") ||
-            (!bodyLower.contains("rate limit") && bodyLower.contains("daily"))
-        val cooldownMs = (retryAfterSec?.coerceIn(30L, 3600L) ?: if (isQuota) 600L else 60L) * 1000L
-        val health = if (isQuota) ProviderHealthStatus.QUOTA_EXHAUSTED else ProviderHealthStatus.RATE_LIMITED
-        val errType = if (isQuota) QuizErrorType.FREE_QUOTA_EXHAUSTED else QuizErrorType.RATE_LIMIT_EXCEEDED
-        val quotaMsg = extractQuotaSummary(resp.headers)
-        val safeMsg = keyStore.redactSecrets(
-            if (retryAfterSec != null) "Rate limit reached; retry after ${retryAfterSec}s."
-            else "Free-tier rate limit or quota reached on ${provider.displayName}."
-        )
-        updateHealth(provider, health, safeMsg, quotaMsg, cooldownUntil = System.currentTimeMillis() + cooldownMs)
-        return providerFailure(rawInput, classified, errType, safeMsg)
+    private fun summarizeProviderHealth(keys: List<ApiKeyUiState>): ProviderHealthStatus {
+        if (keys.isEmpty()) return ProviderHealthStatus.UNCONFIGURED
+        if (keys.any { it.healthStatus == ApiKeyHealthStatus.WORKING }) return ProviderHealthStatus.HEALTHY
+        if (keys.any { it.healthStatus == ApiKeyHealthStatus.NOT_TESTED }) return ProviderHealthStatus.READY
+        if (keys.any { it.healthStatus == ApiKeyHealthStatus.FREE_TIER_UNVERIFIED }) return ProviderHealthStatus.READY
+        if (keys.all { it.healthStatus == ApiKeyHealthStatus.INVALID_KEY }) return ProviderHealthStatus.INVALID_KEY
+        if (keys.all { it.healthStatus == ApiKeyHealthStatus.QUOTA_EXHAUSTED }) return ProviderHealthStatus.QUOTA_EXHAUSTED
+        if (keys.any { it.healthStatus == ApiKeyHealthStatus.RATE_LIMITED }) return ProviderHealthStatus.RATE_LIMITED
+        if (keys.any { it.healthStatus == ApiKeyHealthStatus.MODEL_UNAVAILABLE }) return ProviderHealthStatus.MODEL_UNAVAILABLE
+        if (keys.any { it.healthStatus == ApiKeyHealthStatus.ACCESS_RESTRICTED }) return ProviderHealthStatus.PAID_MODEL_BLOCKED
+        return ProviderHealthStatus.UNAVAILABLE
     }
 
-    private fun handleOtherHttpFailure(
-        provider: AiProviderId,
-        rawInput: String,
-        classified: ClassifiedQuestion,
-        resp: HttpResponseData
-    ): MathSolveResult.Failure {
-        val bodyLower = resp.body.lowercase()
-        return when {
-            resp.statusCode == 404 || (resp.statusCode == 400 && (bodyLower.contains("model") || bodyLower.contains("not found"))) -> {
-                updateHealth(provider, ProviderHealthStatus.MODEL_UNAVAILABLE, "Selected free model unavailable (HTTP ${resp.statusCode})")
-                providerFailure(rawInput, classified, QuizErrorType.MODEL_UNAVAILABLE, "Selected free model on ${provider.displayName} is unavailable.")
-            }
-            resp.statusCode == 402 || bodyLower.contains("insufficient credits") || bodyLower.contains("payment required") -> {
-                updateHealth(provider, ProviderHealthStatus.PAID_MODEL_BLOCKED, "Provider requested payment; blocked.")
-                providerFailure(rawInput, classified, QuizErrorType.PAID_MODEL_BLOCKED, "${provider.displayName} requires credits for this request; blocked for free-tier safety.")
-            }
-            else -> {
-                val safeDetail = if (resp.errorMessage != null) keyStore.redactSecrets(resp.errorMessage) else "HTTP ${resp.statusCode}"
-                updateHealth(provider, ProviderHealthStatus.UNAVAILABLE, "${provider.displayName} unavailable: $safeDetail")
-                providerFailure(rawInput, classified, QuizErrorType.PROVIDER_UNAVAILABLE, "${provider.displayName} is unavailable ($safeDetail).")
-            }
-        }
+    private fun markCheckStarted(keyId: String, settings: AppSettings): Boolean {
+        if (!inFlightKeyChecks.add(keyId)) return false
+        _checkingKeyIds.value = inFlightKeyChecks.toSet()
+        refreshStates(settings)
+        return true
     }
 
-    private fun updateHealth(
-        provider: AiProviderId,
-        status: ProviderHealthStatus,
-        msg: String?,
-        quotaSummary: String? = null,
-        cooldownUntil: Long? = null
-    ) {
-        healthMap[provider] = RuntimeHealth(
-            health = status,
-            statusMessage = msg?.let { keyStore.redactSecrets(it) },
-            quotaSummary = quotaSummary ?: healthMap[provider]?.quotaSummary,
-            cooldownUntilMillis = cooldownUntil,
-            lastCheckedAtMillis = System.currentTimeMillis()
-        )
+    private fun markCheckFinished(keyId: String, settings: AppSettings) {
+        inFlightKeyChecks.remove(keyId)
+        _checkingKeyIds.value = inFlightKeyChecks.toSet()
+        refreshStates(settings)
     }
 
-    private fun mapErrorTypeToHealth(errorType: QuizErrorType?): ProviderHealthStatus = when (errorType) {
-        QuizErrorType.MISSING_API_KEY -> ProviderHealthStatus.UNCONFIGURED
-        QuizErrorType.INVALID_API_KEY -> ProviderHealthStatus.INVALID_KEY
-        QuizErrorType.RATE_LIMIT_EXCEEDED -> ProviderHealthStatus.RATE_LIMITED
-        QuizErrorType.FREE_QUOTA_EXHAUSTED -> ProviderHealthStatus.QUOTA_EXHAUSTED
-        QuizErrorType.MODEL_UNAVAILABLE -> ProviderHealthStatus.MODEL_UNAVAILABLE
-        QuizErrorType.PAID_MODEL_BLOCKED -> ProviderHealthStatus.PAID_MODEL_BLOCKED
-        else -> ProviderHealthStatus.UNAVAILABLE
+    private fun setKeyHealth(keyId: String, state: RuntimeKeyHealth) {
+        keyHealthMap[keyId] = state
     }
 
-    private fun extractQuotaSummary(headers: Map<String, String>): String? {
-        val remReq = headers.entries.firstOrNull { it.key.equals("x-ratelimit-remaining-requests", ignoreCase = true) }?.value
-        val limitReq = headers.entries.firstOrNull { it.key.equals("x-ratelimit-limit-requests", ignoreCase = true) }?.value
-        val retry = headers.entries.firstOrNull { it.key.equals("Retry-After", ignoreCase = true) }?.value
-        return buildList {
-            if (remReq != null && limitReq != null) add("Requests: $remReq/$limitReq remaining")
-            else if (remReq != null) add("Remaining: $remReq")
-            if (retry != null) add("Retry-After: ${retry}s")
-        }.joinToString(" • ").ifEmpty { null }
+    private fun updateKeyRuntime(keyId: String, transform: (RuntimeKeyHealth) -> RuntimeKeyHealth) {
+        keyHealthMap.compute(keyId) { _, prev -> transform(prev ?: RuntimeKeyHealth()) }
     }
 
-    private fun buildOpenAiStylePayload(model: String, prompt: String): String {
-        return JSONObject().apply {
-            put("model", model)
-            put("temperature", 0.1)
-            put("max_tokens", 280)
-            put("messages", JSONArray().put(
-                JSONObject().apply {
-                    put("role", "user")
-                    put("content", prompt)
-                }
-            ))
-        }.toString()
+    private fun getKeyUiState(keyId: String, settings: AppSettings): ApiKeyUiState? {
+        refreshStates(settings)
+        return _providerStates.value.flatMap { it.keys }.firstOrNull { it.id == keyId }
     }
 
     private fun buildStrictEducationalPrompt(
@@ -521,27 +1114,6 @@ class AiProviderManager(private val keyStore: SecureKeyStore) {
             EXPLANATION: <1-2 clear educational sentences>$opts
             Question: $question
             """.trimIndent()
-        }
-    }
-
-    private fun extractProviderAnswerText(provider: AiProviderId, body: String): String? {
-        return try {
-            val root = JSONObject(body)
-            when (provider) {
-                AiProviderId.GEMINI -> root.optJSONArray("candidates")
-                    ?.optJSONObject(0)
-                    ?.optJSONObject("content")
-                    ?.optJSONArray("parts")
-                    ?.optJSONObject(0)
-                    ?.optString("text")
-                AiProviderId.GROQ, AiProviderId.OPENROUTER -> root.optJSONArray("choices")
-                    ?.optJSONObject(0)
-                    ?.optJSONObject("message")
-                    ?.optString("content")
-                AiProviderId.WOLFRAM_ALPHA -> body
-            }?.trim()
-        } catch (_: Exception) {
-            null
         }
     }
 
@@ -572,7 +1144,7 @@ class AiProviderManager(private val keyStore: SecureKeyStore) {
             questionType = classified.questionType,
             explanation = expLine ?: rawReply.take(360),
             isUncertain = uncertain,
-            verificationNote = "AI-assisted response from $providerName (Free Tier).",
+            verificationNote = "AI-assisted response from $providerName.",
             isOnlineResult = true,
             verificationStatus = VerificationStatus.ONLINE_AI_ASSISTED,
             providerUsed = providerName
@@ -615,5 +1187,22 @@ class AiProviderManager(private val keyStore: SecureKeyStore) {
             .mapNotNull { token -> AiProviderId.entries.firstOrNull { it.name == token.trim() } }
             .distinct()
         return (parsed + AiProviderId.entries).distinct()
+    }
+
+    companion object {
+        private const val MAX_CONCURRENT_CHECKS = 3
+        private const val MAX_FALLBACK_ATTEMPTS = 8
+        private const val MODEL_CACHE_TTL_MS = 10 * 60_000L
+
+        private val RECOVERABLE_FALLBACK_CODES = setOf(
+            ApiErrorCode.RATE_LIMITED,
+            ApiErrorCode.QUOTA_EXCEEDED,
+            ApiErrorCode.MODEL_NOT_FOUND,
+            ApiErrorCode.UNSUPPORTED_METHOD,
+            ApiErrorCode.SERVER_ERROR,
+            ApiErrorCode.NETWORK_ERROR,
+            ApiErrorCode.BILLING_OR_ACCESS_RESTRICTION,
+            ApiErrorCode.INVALID_API_KEY
+        )
     }
 }

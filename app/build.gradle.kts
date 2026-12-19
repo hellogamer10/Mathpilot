@@ -20,6 +20,15 @@ android {
     versionName = "1.0"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+
+    val sourceCommitSha = (System.getenv("QUIZPILOT_SOURCE_COMMIT") ?: "local-dev")
+      .replace("\"", "")
+      .trim()
+      .ifEmpty { "local-dev" }
+    buildConfigField("String", "SOURCE_COMMIT_SHA", "\"$sourceCommitSha\"")
+    buildConfigField("String", "UPDATE_REPO_OWNER", "\"hellogamer10\"")
+    buildConfigField("String", "UPDATE_REPO_NAME", "\"QuizPilot\"")
+    buildConfigField("String", "UPDATE_MANIFEST_URL", "\"https://raw.githubusercontent.com/hellogamer10/QuizPilot/main/update-manifest.json\"")
   }
 
   // Do not remove or modify these signingConfigs. They are necessary for building, installing,

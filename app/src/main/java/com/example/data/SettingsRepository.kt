@@ -37,6 +37,9 @@ class SettingsRepository(private val context: Context) {
         val OPENROUTER_ENABLED = booleanPreferencesKey("openrouter_enabled")
         val OPENROUTER_MODEL = stringPreferencesKey("openrouter_model")
         val PROVIDER_PRIORITY_ORDER = stringPreferencesKey("provider_priority_order")
+        val AUTO_FALLBACK_ENABLED = booleanPreferencesKey("auto_fallback_enabled")
+        val FREE_ONLY_MODE = booleanPreferencesKey("free_only_mode")
+        val PREFERRED_PROVIDER = stringPreferencesKey("preferred_provider")
     }
 
     val settingsFlow: Flow<AppSettings> = context.quizPilotDataStore.data.map { prefs ->
@@ -63,7 +66,10 @@ class SettingsRepository(private val context: Context) {
             groqModel = prefs[Keys.GROQ_MODEL] ?: "llama-3.3-70b-versatile",
             openRouterEnabled = prefs[Keys.OPENROUTER_ENABLED] ?: false,
             openRouterModel = prefs[Keys.OPENROUTER_MODEL] ?: "meta-llama/llama-3.3-70b-instruct:free",
-            providerPriorityOrder = prefs[Keys.PROVIDER_PRIORITY_ORDER] ?: "WOLFRAM_ALPHA,GEMINI,GROQ,OPENROUTER"
+            providerPriorityOrder = prefs[Keys.PROVIDER_PRIORITY_ORDER] ?: "WOLFRAM_ALPHA,GEMINI,GROQ,OPENROUTER",
+            autoFallbackEnabled = prefs[Keys.AUTO_FALLBACK_ENABLED] ?: true,
+            freeOnlyMode = prefs[Keys.FREE_ONLY_MODE] ?: true,
+            preferredProvider = prefs[Keys.PREFERRED_PROVIDER] ?: "AUTO"
         )
     }
 
@@ -137,5 +143,17 @@ class SettingsRepository(private val context: Context) {
 
     suspend fun setProviderPriorityOrder(csv: String) {
         context.quizPilotDataStore.edit { it[Keys.PROVIDER_PRIORITY_ORDER] = csv }
+    }
+
+    suspend fun setAutoFallbackEnabled(enabled: Boolean) {
+        context.quizPilotDataStore.edit { it[Keys.AUTO_FALLBACK_ENABLED] = enabled }
+    }
+
+    suspend fun setFreeOnlyMode(enabled: Boolean) {
+        context.quizPilotDataStore.edit { it[Keys.FREE_ONLY_MODE] = enabled }
+    }
+
+    suspend fun setPreferredProvider(provider: String) {
+        context.quizPilotDataStore.edit { it[Keys.PREFERRED_PROVIDER] = provider.ifBlank { "AUTO" } }
     }
 }

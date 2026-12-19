@@ -117,6 +117,12 @@ class HistoryRepository(context: Context) {
         cacheChangeVersion.value += 1
     }
 
+    fun isDatabaseAccessible(): Boolean = runCatching {
+        dbHelper.readableDatabase.rawQuery("SELECT COUNT(*) FROM $TABLE_NAME", null).use { c ->
+            c.moveToFirst()
+        }
+    }.getOrDefault(false)
+
     fun getCachedStateSync(fingerprint: String): CachedQuestionState? {
         val db = dbHelper.readableDatabase
         db.query(

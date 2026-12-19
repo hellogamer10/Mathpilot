@@ -27,5 +27,8 @@ data class AppSettings(
     val groqModel: String = "llama-3.3-70b-versatile",
     val openRouterEnabled: Boolean = false,
     val openRouterModel: String = "meta-llama/llama-3.3-70b-instruct:free",
-    val providerPriorityOrder: String = "WOLFRAM_ALPHA,GEMINI,GROQ,OPENROUTER"
+    val providerPriorityOrder: String = "WOLFRAM_ALPHA,GEMINI,GROQ,OPENROUTER",
+    val autoFallbackEnabled: Boolean = true,
+    val freeOnlyMode: Boolean = true,
+    val preferredProvider: String = "AUTO"
 )

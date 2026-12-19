@@ -8,6 +8,7 @@ import com.example.data.AppSettings
 import com.example.data.HistoryEntry
 import com.example.data.ThemeMode
 import com.example.knowledge.AiProviderId
+import com.example.knowledge.ApiHealthCheckProgress
 import com.example.knowledge.NetworkConnectivityMonitor
 import com.example.knowledge.ProviderUiState
 import com.example.knowledge.QuestionCandidate
@@ -17,9 +18,13 @@ import com.example.math.ProblemSource
 import com.example.math.SubjectCategory
 import com.example.scanner.ScannerStatus
 import com.example.scanner.ScannerUiSnapshot
+import com.example.updater.PostUpdateHealthChecks
+import com.example.updater.UpdateConfig
+import com.example.updater.UpdateUiState
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -36,6 +41,7 @@ class MathPilotViewModel(application: Application) : AndroidViewModel(applicatio
     private val scannerRepo = app.scannerSessionRepository
     private val keyStore = app.secureKeyStore
     private val aiManager = app.aiProviderManager
+    private val updateManager = app.appUpdateManager
 
     val settings: StateFlow<AppSettings> = settingsRepo.settingsFlow
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), AppSettings())
@@ -43,6 +49,9 @@ class MathPilotViewModel(application: Application) : AndroidViewModel(applicatio
     val scannerSnapshot: StateFlow<ScannerUiSnapshot> = scannerRepo.snapshot
 
     val providerStates: StateFlow<List<ProviderUiState>> = aiManager.providerStates
+    val healthProgress: StateFlow<ApiHealthCheckProgress> = aiManager.healthProgress
+    val checkingKeyIds: StateFlow<Set<String>> = aiManager.checkingKeyIds
+    val updateUiState: StateFlow<UpdateUiState> = updateManager.uiState
 
     val cachedQuestionCount: StateFlow<Int> = historyRepo.observeCacheCount()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 0)
@@ -76,6 +85,8 @@ class MathPilotViewModel(application: Application) : AndroidViewModel(applicatio
     val activeSolution: StateFlow<MathSolveResult.Success?> = _activeSolution.asStateFlow()
 
     private var activeSolveJob: Job? = null
+    private var activeHealthCheckJob: Job? = null
+    private var lastAutoCheckAtMillis: Long = 0L
 
     init {
         viewModelScope.launch {
@@ -91,6 +102,29 @@ class MathPilotViewModel(application: Application) : AndroidViewModel(applicatio
                     _activeSolution.value = snap.latestResult
                 }
             }
+        }
+        viewModelScope.launch {
+            _isSolving.collect { solving ->
+                updateManager.onActiveSolvingStateChanged(solving)
+            }
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            val dbOk = historyRepo.isDatabaseAccessible()
+            val apiOk = runCatching { keyStore.listKeys(); true }.getOrDefault(false)
+            val uiOk = runCatching { scannerRepo.snapshot.value; true }.getOrDefault(false)
+            updateManager.runPostUpdateVerification(
+                PostUpdateHealthChecks(
+                    databaseAccessible = dbOk,
+                    apiSettingsAccessible = apiOk,
+                    coreUiAndOverlayInitialized = uiOk
+                )
+            )
+            delay(UpdateConfig.STARTUP_CHECK_DELAY_MS)
+            updateManager.checkForUpdates(
+                manual = false,
+                offlineOnlyMode = settings.value.offlineOnlyMode,
+                isActivelySolving = _isSolving.value
+            )
         }
     }
 
@@ -281,7 +315,7 @@ class MathPilotViewModel(application: Application) : AndroidViewModel(applicatio
         viewModelScope.launch { settingsRepo.setSelectedSubject(subject) }
     }
 
-    // Provider Configuration & Keystore Security
+    // Provider Configuration, Multi-Key Management & Keystore Security
     fun saveProviderKey(provider: AiProviderId, key: String) {
         keyStore.saveKey(provider, key)
         aiManager.clearHealth(provider)
@@ -294,19 +328,74 @@ class MathPilotViewModel(application: Application) : AndroidViewModel(applicatio
         aiManager.refreshStates(settings.value)
     }
 
+    fun addApiKey(provider: AiProviderId, label: String, rawKey: String, setPreferred: Boolean = false) {
+        val added = keyStore.addKey(provider, label, rawKey, setPreferred = setPreferred)
+        aiManager.refreshStates(settings.value)
+        if (added != null && !settings.value.offlineOnlyMode) {
+            checkSingleApiKey(added.id)
+        }
+    }
+
+    fun updateApiKey(keyId: String, label: String? = null, rawKey: String? = null, selectedModel: String? = null) {
+        val updated = keyStore.updateKey(keyId, label = label, rawKey = rawKey, selectedModel = selectedModel)
+        if (!rawKey.isNullOrBlank()) {
+            aiManager.clearKeyHealth(keyId)
+        }
+        aiManager.refreshStates(settings.value)
+        if (updated != null && !rawKey.isNullOrBlank() && !settings.value.offlineOnlyMode) {
+            checkSingleApiKey(updated.id)
+        }
+    }
+
+    fun removeApiKeyById(keyId: String) {
+        keyStore.removeKeyById(keyId)
+        aiManager.clearKeyHealth(keyId)
+        aiManager.refreshStates(settings.value)
+    }
+
+    fun setPreferredApiKey(provider: AiProviderId, keyId: String) {
+        keyStore.setPreferredKey(provider, keyId)
+        aiManager.refreshStates(settings.value)
+    }
+
     fun setProviderEnabled(provider: AiProviderId, enabled: Boolean) {
         viewModelScope.launch {
             settingsRepo.setProviderEnabled(provider, enabled)
-            aiManager.refreshStates(settings.value)
+            aiManager.refreshStates(settings.value.copy(
+                wolframEnabled = if (provider == AiProviderId.WOLFRAM_ALPHA) enabled else settings.value.wolframEnabled,
+                geminiEnabled = if (provider == AiProviderId.GEMINI) enabled else settings.value.geminiEnabled,
+                groqEnabled = if (provider == AiProviderId.GROQ) enabled else settings.value.groqEnabled,
+                openRouterEnabled = if (provider == AiProviderId.OPENROUTER) enabled else settings.value.openRouterEnabled
+            ))
         }
     }
 
     fun setProviderModel(provider: AiProviderId, modelId: String) {
-        aiManager.clearHealth(provider)
+        val preferredMeta = keyStore.getPreferredKeyMeta(provider)
+        if (preferredMeta != null) {
+            keyStore.updateKey(preferredMeta.id, selectedModel = modelId)
+        }
         viewModelScope.launch {
             settingsRepo.setProviderModel(provider, modelId)
             aiManager.refreshStates(settings.value)
         }
+    }
+
+    fun setKeyModel(keyId: String, modelId: String) {
+        keyStore.updateKey(keyId, selectedModel = modelId)
+        aiManager.refreshStates(settings.value)
+    }
+
+    fun setAutoFallbackEnabled(enabled: Boolean) {
+        viewModelScope.launch { settingsRepo.setAutoFallbackEnabled(enabled) }
+    }
+
+    fun setFreeOnlyMode(enabled: Boolean) {
+        viewModelScope.launch { settingsRepo.setFreeOnlyMode(enabled) }
+    }
+
+    fun setPreferredProvider(provider: String) {
+        viewModelScope.launch { settingsRepo.setPreferredProvider(provider) }
     }
 
     fun moveProviderPriority(provider: AiProviderId, moveUp: Boolean) {
@@ -323,6 +412,45 @@ class MathPilotViewModel(application: Application) : AndroidViewModel(applicatio
         current[targetIdx] = provider
         viewModelScope.launch {
             settingsRepo.setProviderPriorityOrder(current.joinToString(",") { it.name })
+        }
+    }
+
+    fun onApiSettingsOpened() {
+        val now = System.currentTimeMillis()
+        if (settings.value.offlineOnlyMode) return
+        if (activeHealthCheckJob?.isActive == true) return
+        if (now - lastAutoCheckAtMillis < 30_000L) return
+        if (keyStore.listKeys().isEmpty()) return
+        lastAutoCheckAtMillis = now
+        checkAllApiKeys(forceModelRefresh = false)
+    }
+
+    fun checkAllApiKeys(forceModelRefresh: Boolean = false) {
+        activeHealthCheckJob?.cancel()
+        activeHealthCheckJob = viewModelScope.launch {
+            try {
+                aiManager.checkAllKeys(settings.value, forceModelRefresh = forceModelRefresh)
+            } catch (_: CancellationException) {
+                // Cancelled cleanly when user triggers a newer check or switches away
+            }
+        }
+    }
+
+    fun checkSingleApiKey(keyId: String) {
+        viewModelScope.launch {
+            aiManager.checkSingleKey(keyId, settings.value, forceModelRefresh = false)
+        }
+    }
+
+    fun refreshKeyModels(keyId: String) {
+        viewModelScope.launch {
+            aiManager.refreshModelsForKey(keyId, settings.value)
+        }
+    }
+
+    fun testKeyModel(keyId: String, modelId: String? = null) {
+        viewModelScope.launch {
+            aiManager.testModelForKey(keyId, modelId, settings.value)
         }
     }
 
@@ -345,6 +473,46 @@ class MathPilotViewModel(application: Application) : AndroidViewModel(applicatio
             aiManager.refreshStates(settings.value)
         }
     }
+
+    // In-App Update & Source Change Detection
+    fun checkForUpdatesManual() {
+        viewModelScope.launch {
+            updateManager.checkForUpdates(
+                manual = true,
+                offlineOnlyMode = settings.value.offlineOnlyMode,
+                isActivelySolving = _isSolving.value
+            )
+        }
+    }
+
+    fun setAutoUpdateCheckEnabled(enabled: Boolean) {
+        updateManager.setAutoCheckEnabled(enabled)
+    }
+
+    fun downloadAvailableUpdate() {
+        val manifest = updateManager.uiState.value.availableManifest ?: return
+        viewModelScope.launch {
+            updateManager.downloadAndVerifyUpdate(manifest)
+        }
+    }
+
+    fun cancelUpdateDownload() {
+        updateManager.cancelDownload()
+    }
+
+    fun dismissUpdateDialogForLater() {
+        updateManager.dismissUpdateDialogForLater()
+    }
+
+    fun installVerifiedUpdate(apkPath: String): Boolean {
+        return updateManager.launchSystemInstaller(apkPath)
+    }
+
+    fun refreshUpdateInstallPermission() {
+        updateManager.refreshInstallPermissionState()
+    }
+
+    fun getInstallPermissionIntent() = updateManager.createInstallPermissionIntent()
 
     fun setAppInForeground(inForeground: Boolean) {
         scannerRepo.isAppInForeground = inForeground

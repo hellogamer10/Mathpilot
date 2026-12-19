@@ -88,7 +88,7 @@ object QuizSolverCoordinator {
             )
         }
 
-        val effectiveSettings = settings ?: AppSettings(
+        val effectiveSettings = settings?.copy(offlineOnlyMode = offlineOnlyMode) ?: AppSettings(
             offlineOnlyMode = offlineOnlyMode,
             angleUnitDegrees = angleUnitDegrees,
             selectedSubject = selectedSubjectOverride

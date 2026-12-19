@@ -83,6 +83,7 @@ import com.example.scanner.AccessibilityServiceState
 import com.example.scanner.FloatingOverlayController
 import com.example.scanner.ScreenCaptureService
 import com.example.ui.MathPilotViewModel
+import com.example.ui.components.UpdateAvailableDialog
 import com.example.ui.screens.HistoryScreen
 import com.example.ui.screens.HomeScreen
 import com.example.ui.screens.ScannerScreen
@@ -170,6 +171,9 @@ fun MathPilotRoot(
     val activeSolution by viewModel.activeSolution.collectAsStateWithLifecycle()
     val providerStates by viewModel.providerStates.collectAsStateWithLifecycle()
     val testingProvider by viewModel.testingProvider.collectAsStateWithLifecycle()
+    val healthProgress by viewModel.healthProgress.collectAsStateWithLifecycle()
+    val checkingKeyIds by viewModel.checkingKeyIds.collectAsStateWithLifecycle()
+    val updateUiState by viewModel.updateUiState.collectAsStateWithLifecycle()
     val cachedQuestionCount by viewModel.cachedQuestionCount.collectAsStateWithLifecycle()
     val isInternetConnected by viewModel.isInternetConnected.collectAsStateWithLifecycle()
 
@@ -194,6 +198,7 @@ fun MathPilotRoot(
                 Lifecycle.Event.ON_STOP -> viewModel.setAppInForeground(false)
                 Lifecycle.Event.ON_RESUME -> {
                     viewModel.refreshConnectivity()
+                    viewModel.refreshUpdateInstallPermission()
                     hasOverlayPermission = Settings.canDrawOverlays(context)
                     hasNotificationPermission = checkNotificationPermission(context)
                     hasAccessibilityPermission = AccessibilityServiceState.isConnected.value ||
@@ -503,6 +508,8 @@ fun MathPilotRoot(
                             isOverlayVisible = scannerSnapshot.isOverlayVisible,
                             providerStates = providerStates,
                             testingProvider = testingProvider,
+                            healthProgress = healthProgress,
+                            checkingKeyIds = checkingKeyIds,
                             cachedQuestionCount = cachedQuestionCount,
                             onThemeModeChange = viewModel::setThemeMode,
                             onScanIntervalChange = viewModel::setScanIntervalSeconds,
@@ -535,6 +542,35 @@ fun MathPilotRoot(
                             onMoveProviderPriority = viewModel::moveProviderPriority,
                             onTestProviderConnection = viewModel::testProviderConnection,
                             onRefreshOpenRouterCatalog = viewModel::refreshOpenRouterFreeModels,
+                            onApiSettingsOpened = viewModel::onApiSettingsOpened,
+                            onCheckAllKeys = { viewModel.checkAllApiKeys(forceModelRefresh = false) },
+                            onAddApiKey = { provider, label, key, preferred ->
+                                viewModel.addApiKey(provider, label, key, preferred)
+                                Toast.makeText(context, "${provider.displayName} key encrypted in Keystore", Toast.LENGTH_SHORT).show()
+                            },
+                            onUpdateApiKey = { keyId, label, rawKey ->
+                                viewModel.updateApiKey(keyId, label = label, rawKey = rawKey)
+                            },
+                            onRemoveApiKeyById = viewModel::removeApiKeyById,
+                            onSetPreferredApiKey = viewModel::setPreferredApiKey,
+                            onSelectKeyModel = viewModel::setKeyModel,
+                            onCheckSingleKey = viewModel::checkSingleApiKey,
+                            onRefreshKeyModels = viewModel::refreshKeyModels,
+                            onTestKeyModel = viewModel::testKeyModel,
+                            onAutoFallbackChange = viewModel::setAutoFallbackEnabled,
+                            onFreeOnlyChange = viewModel::setFreeOnlyMode,
+                            onPreferredProviderChange = viewModel::setPreferredProvider,
+                            updateUiState = updateUiState,
+                            onCheckForUpdates = viewModel::checkForUpdatesManual,
+                            onAutoUpdateCheckChange = viewModel::setAutoUpdateCheckEnabled,
+                            onDownloadUpdate = viewModel::downloadAvailableUpdate,
+                            onCancelUpdateDownload = viewModel::cancelUpdateDownload,
+                            onInstallVerifiedApk = { path -> viewModel.installVerifiedUpdate(path) },
+                            onRequestInstallPermission = {
+                                viewModel.getInstallPermissionIntent()?.let { intent ->
+                                    runCatching { context.startActivity(intent) }
+                                }
+                            },
                             onRequestAccessibilityPermission = { openAccessibilitySettings() },
                             onHapticsChange = viewModel::setHapticFeedbackEnabled,
                             onSaveHistoryChange = viewModel::setSaveHistoryEnabled,
@@ -545,6 +581,17 @@ fun MathPilotRoot(
                         )
                     }
                 }
+            }
+
+            val pendingManifest = updateUiState.availableManifest
+            if (updateUiState.showUpdateDialog && pendingManifest != null) {
+                UpdateAvailableDialog(
+                    installedVersionName = updateUiState.installedVersionName,
+                    installedVersionCode = updateUiState.installedVersionCode,
+                    manifest = pendingManifest,
+                    onDownloadUpdate = viewModel::downloadAvailableUpdate,
+                    onLater = viewModel::dismissUpdateDialogForLater
+                )
             }
         }
     }

@@ -39,10 +39,13 @@ import com.example.R
 import com.example.data.AppSettings
 import com.example.data.ThemeMode
 import com.example.knowledge.AiProviderId
+import com.example.knowledge.ApiHealthCheckProgress
 import com.example.knowledge.ProviderUiState
-import com.example.ui.components.AiProvidersSectionCard
+import com.example.ui.components.ApiHealthDashboardCard
 import com.example.ui.components.ApiSetupGuideCard
+import com.example.ui.components.AppUpdatesSectionCard
 import com.example.ui.components.QuestionCacheCard
+import com.example.updater.UpdateUiState
 
 @Composable
 fun SettingsScreen(
@@ -53,6 +56,8 @@ fun SettingsScreen(
     isOverlayVisible: Boolean,
     providerStates: List<ProviderUiState> = emptyList(),
     testingProvider: AiProviderId? = null,
+    healthProgress: ApiHealthCheckProgress = ApiHealthCheckProgress(),
+    checkingKeyIds: Set<String> = emptySet(),
     cachedQuestionCount: Int = 0,
     onThemeModeChange: (ThemeMode) -> Unit,
     onScanIntervalChange: (Int) -> Unit,
@@ -72,6 +77,26 @@ fun SettingsScreen(
     onMoveProviderPriority: (AiProviderId, Boolean) -> Unit = { _, _ -> },
     onTestProviderConnection: (AiProviderId) -> Unit = {},
     onRefreshOpenRouterCatalog: () -> Unit = {},
+    onApiSettingsOpened: () -> Unit = {},
+    onCheckAllKeys: () -> Unit = {},
+    onAddApiKey: (AiProviderId, String, String, Boolean) -> Unit = { _, _, _, _ -> },
+    onUpdateApiKey: (String, String?, String?) -> Unit = { _, _, _ -> },
+    onRemoveApiKeyById: (String) -> Unit = {},
+    onSetPreferredApiKey: (AiProviderId, String) -> Unit = { _, _ -> },
+    onSelectKeyModel: (String, String) -> Unit = { _, _ -> },
+    onCheckSingleKey: (String) -> Unit = {},
+    onRefreshKeyModels: (String) -> Unit = {},
+    onTestKeyModel: (String, String?) -> Unit = { _, _ -> },
+    onAutoFallbackChange: (Boolean) -> Unit = {},
+    onFreeOnlyChange: (Boolean) -> Unit = {},
+    onPreferredProviderChange: (String) -> Unit = {},
+    updateUiState: UpdateUiState = UpdateUiState(),
+    onCheckForUpdates: () -> Unit = {},
+    onAutoUpdateCheckChange: (Boolean) -> Unit = {},
+    onDownloadUpdate: () -> Unit = {},
+    onCancelUpdateDownload: () -> Unit = {},
+    onInstallVerifiedApk: (String) -> Unit = {},
+    onRequestInstallPermission: () -> Unit = {},
     onRequestAccessibilityPermission: () -> Unit,
     onHapticsChange: (Boolean) -> Unit,
     onSaveHistoryChange: (Boolean) -> Unit,
@@ -282,16 +307,26 @@ fun SettingsScreen(
         }
 
         item(key = "settings_ai_providers") {
-            AiProvidersSectionCard(
+            ApiHealthDashboardCard(
+                settings = settings,
                 providerStates = providerStates,
-                testingProvider = testingProvider,
+                healthProgress = healthProgress,
+                checkingKeyIds = checkingKeyIds,
+                onApiSettingsOpened = onApiSettingsOpened,
+                onCheckAllKeys = onCheckAllKeys,
                 onToggleProvider = onToggleProvider,
-                onSaveKey = onSaveProviderKey,
-                onRemoveKey = onRemoveProviderKey,
-                onSelectModel = onSelectProviderModel,
                 onMovePriority = onMoveProviderPriority,
-                onTestConnection = onTestProviderConnection,
-                onRefreshOpenRouterCatalog = onRefreshOpenRouterCatalog,
+                onAddKey = onAddApiKey,
+                onUpdateKey = onUpdateApiKey,
+                onRemoveKeyById = onRemoveApiKeyById,
+                onSetPreferredKey = onSetPreferredApiKey,
+                onSelectKeyModel = onSelectKeyModel,
+                onCheckSingleKey = onCheckSingleKey,
+                onRefreshKeyModels = onRefreshKeyModels,
+                onTestKeyModel = onTestKeyModel,
+                onAutoFallbackChange = onAutoFallbackChange,
+                onFreeOnlyChange = onFreeOnlyChange,
+                onPreferredProviderChange = onPreferredProviderChange,
                 modifier = Modifier.widthIn(max = 640.dp)
             )
         }
@@ -356,6 +391,20 @@ fun SettingsScreen(
                     )
                 }
             }
+        }
+
+        item(key = "settings_updates") {
+            AppUpdatesSectionCard(
+                updateState = updateUiState,
+                offlineOnlyMode = settings.offlineOnlyMode,
+                onCheckForUpdates = onCheckForUpdates,
+                onAutoCheckChange = onAutoUpdateCheckChange,
+                onDownloadUpdate = onDownloadUpdate,
+                onCancelDownload = onCancelUpdateDownload,
+                onInstallVerifiedApk = onInstallVerifiedApk,
+                onRequestInstallPermission = onRequestInstallPermission,
+                modifier = Modifier.widthIn(max = 640.dp)
+            )
         }
 
         item(key = "settings_about") {

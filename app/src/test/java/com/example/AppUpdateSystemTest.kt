@@ -180,7 +180,7 @@ class AppUpdateSystemTest {
 
         val mgr = createManager(installedVersionCode = 1, installedCommit = oldCommit)
         val state = mgr.checkForUpdates(manual = true, offlineOnlyMode = false)
-        assertEquals(UpdateBuildStatus.BUILD_IN_PROGRESS, state.buildStatus)
+        assertEquals(UpdateBuildStatus.SOURCE_CHANGES_DETECTED, state.buildStatus)
         assertFalse(state.showUpdateDialog)
         assertNull(state.availableManifest)
         assertEquals(tipCommit, state.latestRelevantCommit)
@@ -198,7 +198,7 @@ class AppUpdateSystemTest {
             commitFilesBySha = emptyMap()
         )
         val buildingState = mgr.checkForUpdates(manual = true, offlineOnlyMode = false)
-        assertEquals(UpdateBuildStatus.BUILD_IN_PROGRESS, buildingState.buildStatus)
+        assertEquals(UpdateBuildStatus.BUILDING, buildingState.buildStatus)
         assertFalse(buildingState.showUpdateDialog)
 
         mockGitHubTransport(

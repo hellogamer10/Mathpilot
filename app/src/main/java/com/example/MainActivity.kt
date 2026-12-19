@@ -607,6 +607,8 @@ fun MathPilotRoot(
                 UpdateAvailableDialog(
                     installedVersionName = updateUiState.installedVersionName,
                     installedVersionCode = updateUiState.installedVersionCode,
+                    installedSourceCommit = updateUiState.installedSourceCommit,
+                    changedFileCount = updateUiState.changedFileCount,
                     manifest = pendingManifest,
                     onDownloadUpdate = viewModel::downloadAvailableUpdate,
                     onLater = viewModel::dismissUpdateDialogForLater

@@ -18,6 +18,13 @@ data class DownloadStreamResponse(
 
 interface ApkStreamTransport {
     fun openStream(url: String, connectTimeoutMs: Int = 8000, readTimeoutMs: Int = 20000): DownloadStreamResponse
+
+    fun openStreamWithRange(
+        url: String,
+        rangeStartBytes: Long,
+        connectTimeoutMs: Int = 8000,
+        readTimeoutMs: Int = 20000
+    ): DownloadStreamResponse = openStream(url, connectTimeoutMs, readTimeoutMs)
 }
 
 sealed interface DownloadOutcome {
@@ -27,14 +34,18 @@ sealed interface DownloadOutcome {
 }
 
 /**
- * Streaming HTTPS APK downloader with trusted-host redirect validation, atomic `.part` -> `.apk`
- * promotion, live progress reporting, cancellation, and safe handling of interrupted transfers.
+ * Streaming HTTPS artifact downloader supporting both ZIP-packaged releases and legacy APKs.
+ * Features trusted-host redirect validation, atomic `.part` -> final promotion, HTTP Range
+ * recovery when resuming interrupted transfers, cancellation, and cleanup on failure.
  */
 object UpdateDownloader {
 
     const val UPDATES_DIR_NAME = "updates"
+    const val EXTRACTED_DIR_NAME = "extracted"
     const val PENDING_APK_NAME = "pending_update.apk"
     const val PARTIAL_APK_NAME = "pending_update.apk.part"
+    const val PENDING_ZIP_NAME = "pending_update.zip"
+    const val PARTIAL_ZIP_NAME = "pending_update.zip.part"
     const val DIAGNOSTICS_DIR_NAME = "diagnostics"
 
     private const val MAX_REDIRECTS = 5
@@ -46,6 +57,8 @@ object UpdateDownloader {
 
     fun updatesDir(filesDir: File): File = File(filesDir, UPDATES_DIR_NAME).apply { mkdirs() }
 
+    fun extractedDir(filesDir: File): File = File(updatesDir(filesDir), EXTRACTED_DIR_NAME).apply { mkdirs() }
+
     fun diagnosticsDir(filesDir: File): File = File(updatesDir(filesDir), DIAGNOSTICS_DIR_NAME).apply { mkdirs() }
 
     fun downloadApk(
@@ -53,34 +66,75 @@ object UpdateDownloader {
         filesDir: File,
         cancelled: AtomicBoolean,
         onProgress: (downloadedBytes: Long, totalBytes: Long) -> Unit
+    ): DownloadOutcome = downloadArtifact(
+        url = url,
+        filesDir = filesDir,
+        isZipArchive = false,
+        cancelled = cancelled,
+        onProgress = onProgress
+    )
+
+    fun downloadArtifact(
+        url: String,
+        filesDir: File,
+        isZipArchive: Boolean,
+        cancelled: AtomicBoolean,
+        allowResumeFromPartial: Boolean = false,
+        preservePartialOnInterrupt: Boolean = false,
+        onProgress: (downloadedBytes: Long, totalBytes: Long) -> Unit
     ): DownloadOutcome {
         if (!SourceChangeFilter.isTrustedHttpsUrl(url)) {
             return DownloadOutcome.Failure("Download blocked: untrusted or non-HTTPS URL.", isInterrupted = false)
         }
         val dir = updatesDir(filesDir)
-        val partFile = File(dir, PARTIAL_APK_NAME)
-        val finalFile = File(dir, PENDING_APK_NAME)
-        // Clear any stale partial/final updater file before starting a fresh transfer
-        runCatching { partFile.delete() }
+        val partName = if (isZipArchive) PARTIAL_ZIP_NAME else PARTIAL_APK_NAME
+        val finalName = if (isZipArchive) PENDING_ZIP_NAME else PENDING_APK_NAME
+        val partFile = File(dir, partName)
+        val finalFile = File(dir, finalName)
+
         runCatching { finalFile.delete() }
+        val existingBytes = if (allowResumeFromPartial && partFile.exists() && partFile.length() > 0L) {
+            partFile.length()
+        } else {
+            runCatching { partFile.delete() }
+            0L
+        }
 
         val transport = testOverrideTransport ?: defaultTransport
-        val response = runCatching { transport.openStream(url) }.getOrElse { ex ->
+        val response = runCatching {
+            if (existingBytes > 0L) {
+                transport.openStreamWithRange(url, existingBytes)
+            } else {
+                transport.openStream(url)
+            }
+        }.getOrElse { ex ->
+            if (!preservePartialOnInterrupt) runCatching { partFile.delete() }
             return DownloadOutcome.Failure(ex.message ?: "Network error while starting download.", isInterrupted = true)
         }
+
         try {
             if (response.statusCode !in 200..299 || response.inputStream == null) {
+                if (!preservePartialOnInterrupt && response.statusCode != 416) {
+                    runCatching { partFile.delete() }
+                }
                 return DownloadOutcome.Failure(
                     response.errorMessage ?: "Download server returned HTTP ${response.statusCode}.",
                     isInterrupted = false
                 )
             }
-            val total = response.contentLength
-            var downloaded = 0L
+
+            val isResumedAppend = existingBytes > 0L && response.statusCode == HttpURLConnection.HTTP_PARTIAL
+            val baseOffset = if (isResumedAppend) existingBytes else 0L
+            if (!isResumedAppend && partFile.exists()) {
+                runCatching { partFile.delete() }
+            }
+            val total = if (response.contentLength > 0L) baseOffset + response.contentLength else -1L
+            var downloaded = baseOffset
             val buffer = ByteArray(16 * 1024)
+
             try {
                 response.inputStream.use { input ->
-                    FileOutputStream(partFile).use { output ->
+                    FileOutputStream(partFile, isResumedAppend).use { output ->
                         while (true) {
                             if (cancelled.get()) {
                                 output.flush()
@@ -97,7 +151,7 @@ object UpdateDownloader {
                     }
                 }
             } catch (io: IOException) {
-                runCatching { partFile.delete() }
+                if (!preservePartialOnInterrupt) runCatching { partFile.delete() }
                 return DownloadOutcome.Failure(
                     "Download interrupted: ${io.message ?: "connection lost"}.",
                     isInterrupted = true
@@ -109,7 +163,7 @@ object UpdateDownloader {
                 return DownloadOutcome.Cancelled
             }
             if (downloaded <= 0L || (total > 0L && downloaded < total)) {
-                runCatching { partFile.delete() }
+                if (!preservePartialOnInterrupt) runCatching { partFile.delete() }
                 return DownloadOutcome.Failure(
                     "Download incomplete ($downloaded of $total bytes received).",
                     isInterrupted = true
@@ -120,7 +174,7 @@ object UpdateDownloader {
                     partFile.copyTo(finalFile, overwrite = true)
                     partFile.delete()
                 }.onFailure {
-                    return DownloadOutcome.Failure("Could not finalize downloaded APK file.", isInterrupted = false)
+                    return DownloadOutcome.Failure("Could not finalize downloaded update file.", isInterrupted = false)
                 }
             }
             return DownloadOutcome.Success(finalFile, downloaded)
@@ -130,7 +184,23 @@ object UpdateDownloader {
     }
 
     private class UrlConnectionStreamTransport : ApkStreamTransport {
-        override fun openStream(url: String, connectTimeoutMs: Int, readTimeoutMs: Int): DownloadStreamResponse {
+        override fun openStream(url: String, connectTimeoutMs: Int, readTimeoutMs: Int): DownloadStreamResponse =
+            openInternal(url, rangeStartBytes = 0L, connectTimeoutMs = connectTimeoutMs, readTimeoutMs = readTimeoutMs)
+
+        override fun openStreamWithRange(
+            url: String,
+            rangeStartBytes: Long,
+            connectTimeoutMs: Int,
+            readTimeoutMs: Int
+        ): DownloadStreamResponse =
+            openInternal(url, rangeStartBytes = rangeStartBytes, connectTimeoutMs = connectTimeoutMs, readTimeoutMs = readTimeoutMs)
+
+        private fun openInternal(
+            url: String,
+            rangeStartBytes: Long,
+            connectTimeoutMs: Int,
+            readTimeoutMs: Int
+        ): DownloadStreamResponse {
             var currentUrl = url
             var redirects = 0
             while (redirects <= MAX_REDIRECTS) {
@@ -147,7 +217,10 @@ object UpdateDownloader {
                     requestMethod = "GET"
                     connectTimeout = connectTimeoutMs
                     readTimeout = readTimeoutMs
-                    setRequestProperty("User-Agent", "QuizPilot-Updater/3.0")
+                    setRequestProperty("User-Agent", "QuizPilot-Updater/3.1")
+                    if (rangeStartBytes > 0L) {
+                        setRequestProperty("Range", "bytes=$rangeStartBytes-")
+                    }
                 }
                 val code = conn.responseCode
                 if (code in 300..399) {

@@ -24,8 +24,9 @@ data class PostUpdateOutcome(
 
 /**
  * Verifies post-update app integrity on next launch and conditionally cleans up ONLY
- * updater-owned temporary files inside `filesDir/updates/` after verification passes.
- * If verification fails, diagnostic reports are preserved and cleanup is skipped.
+ * updater-owned temporary files (downloaded ZIP archives, extracted APKs, `.part`/`.tmp` files,
+ * and expired diagnostic reports) inside `filesDir/updates/` after verification passes.
+ * If verification fails, diagnostic reports and temp updater files are preserved and cleanup is skipped.
  */
 object PostUpdateVerifier {
 
@@ -56,7 +57,7 @@ object PostUpdateVerifier {
             )
         }
 
-        // No new update pending and version unchanged: keep existing status, clean expired diagnostics only if last check passed
+        // No new update pending and version unchanged: keep existing status
         if (!isPendingInstall && !isVersionChanged) {
             return PostUpdateOutcome(
                 status = store.postUpdateStatus,
@@ -74,9 +75,9 @@ object PostUpdateVerifier {
             pendingCommit.isNotBlank() &&
             installedSourceCommit.isNotBlank() &&
             installedSourceCommit != "local-dev" &&
-            !installedSourceCommit.equals(pendingCommit, ignoreCase = true)
+            !AppUpdateManager.commitsMatch(installedSourceCommit, pendingCommit)
         ) {
-            failures.add("Installed source commit ($installedSourceCommit) does not match expected ($pendingCommit).")
+            failures.add("Installed source commit (${installedSourceCommit.take(12)}) does not match expected (${pendingCommit.take(12)}).")
         }
         if (!healthChecks.databaseAccessible) {
             failures.add("Database accessibility check failed.")
@@ -105,7 +106,7 @@ object PostUpdateVerifier {
 
         // All checks passed -> safe to clean updater-owned temporary files ONLY
         val cleanupResult = cleanUpdaterTempFiles(filesDir, nowMillis)
-        val okMsg = "Verified vCode $installedVersionCode (${installedSourceCommit.take(7)}): DB, API settings, and overlay OK."
+        val okMsg = "Verified vCode $installedVersionCode (${installedSourceCommit.take(12)}): DB, API settings, and overlay OK."
         store.lastVerifiedVersionCode = installedVersionCode
         store.lastVerifiedCommit = installedSourceCommit
         store.postUpdateStatus = PostUpdateVerificationStatus.PASSED
@@ -122,7 +123,8 @@ object PostUpdateVerifier {
     }
 
     /**
-     * Deletes strictly updater-owned temp files under `filesDir/updates/` and expired diagnostics.
+     * Deletes strictly updater-owned temp files under `filesDir/updates/` (including ZIPs,
+     * `.apk`, `.part`, `.tmp`, the `extracted/` subdirectory, and expired diagnostics).
      * NEVER touches databases, SharedPreferences, DataStore, API keys, or user files.
      */
     fun cleanUpdaterTempFiles(filesDir: File, nowMillis: Long = System.currentTimeMillis()): String {
@@ -133,9 +135,20 @@ object PostUpdateVerifier {
         dir.listFiles()?.forEach { child ->
             if (child.isFile) {
                 val name = child.name.lowercase()
-                if (name.endsWith(".apk") || name.endsWith(".part") || name.endsWith(".tmp")) {
+                if (name.endsWith(".zip") ||
+                    name.endsWith(".apk") ||
+                    name.endsWith(".part") ||
+                    name.endsWith(".tmp")
+                ) {
                     if (child.delete()) deletedCount++
                 }
+            } else if (child.isDirectory && child.name == UpdateDownloader.EXTRACTED_DIR_NAME) {
+                child.walkBottomUp().forEach { entry ->
+                    if (entry != child && entry.isFile) {
+                        if (entry.delete()) deletedCount++
+                    }
+                }
+                runCatching { child.deleteRecursively() }
             }
         }
 

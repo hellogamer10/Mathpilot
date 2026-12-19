@@ -13,6 +13,8 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -38,12 +40,12 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.example.ui.theme.MonoFontFamily
 import com.example.updater.PostUpdateVerificationStatus
 import com.example.updater.UpdateBuildStatus
 import com.example.updater.UpdateDownloadState
 import com.example.updater.UpdateManifest
 import com.example.updater.UpdateUiState
-import com.example.ui.theme.MonoFontFamily
 import java.util.Date
 
 @Composable
@@ -59,11 +61,21 @@ fun AppUpdatesSectionCard(
     modifier: Modifier = Modifier
 ) {
     var showPermissionRationale by remember { mutableStateOf(false) }
+    var diagnosticsExpanded by remember { mutableStateOf(true) }
 
     val statusColor = when (updateState.buildStatus) {
-        UpdateBuildStatus.UPDATE_AVAILABLE -> MaterialTheme.colorScheme.tertiary
-        UpdateBuildStatus.BUILD_FAILED, UpdateBuildStatus.ERROR -> MaterialTheme.colorScheme.error
-        UpdateBuildStatus.BUILD_IN_PROGRESS, UpdateBuildStatus.INCOMPLETE -> MaterialTheme.colorScheme.primary
+        UpdateBuildStatus.UPDATE_AVAILABLE,
+        UpdateBuildStatus.BUILD_READY,
+        UpdateBuildStatus.INSTALL_READY -> MaterialTheme.colorScheme.tertiary
+        UpdateBuildStatus.BUILD_FAILED,
+        UpdateBuildStatus.ERROR -> MaterialTheme.colorScheme.error
+        UpdateBuildStatus.SOURCE_CHANGES_DETECTED,
+        UpdateBuildStatus.BUILDING,
+        UpdateBuildStatus.DOWNLOADING,
+        UpdateBuildStatus.EXTRACTING,
+        UpdateBuildStatus.INSTALLING,
+        UpdateBuildStatus.VERIFYING,
+        UpdateBuildStatus.INCOMPLETE -> MaterialTheme.colorScheme.primary
         UpdateBuildStatus.UP_TO_DATE -> MaterialTheme.colorScheme.tertiary
         else -> MaterialTheme.colorScheme.onSurfaceVariant
     }
@@ -109,11 +121,21 @@ fun AppUpdatesSectionCard(
 
             UpdateInfoRow("Installed version", "v${updateState.installedVersionName} (${updateState.installedVersionCode})")
             UpdateInfoRow("Installed commit", updateState.installedSourceCommit.take(12).ifBlank { "unknown" }, mono = true)
-            if (updateState.latestRelevantCommit.isNotBlank()) {
+            if (updateState.latestSourceCommit.isNotBlank()) {
+                UpdateInfoRow("Latest source commit", updateState.latestSourceCommit.take(12), mono = true)
+            } else if (updateState.latestRelevantCommit.isNotBlank()) {
                 UpdateInfoRow("Latest source commit", updateState.latestRelevantCommit.take(12), mono = true)
             }
-            if (updateState.changedFilesSummary.isNotBlank()) {
-                UpdateInfoRow("Changed files", updateState.changedFilesSummary)
+            if (updateState.latestBuiltCommit.isNotBlank()) {
+                UpdateInfoRow("Latest built commit", updateState.latestBuiltCommit.take(12), mono = true)
+            }
+            if (updateState.changedFileCount > 0 || updateState.changedFilesSummary.isNotBlank()) {
+                val summary = if (updateState.changedFilesSummary.isNotBlank()) {
+                    updateState.changedFilesSummary
+                } else {
+                    "${updateState.changedFileCount} files"
+                }
+                UpdateInfoRow("Changed files", summary)
             }
             val lastCheckLabel = if (updateState.lastCheckAtMillis > 0L) {
                 remember(updateState.lastCheckAtMillis) {
@@ -127,7 +149,12 @@ fun AppUpdatesSectionCard(
             Text(
                 text = updateState.statusDetail,
                 style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
+                color = if (updateState.buildStatus == UpdateBuildStatus.BUILD_FAILED || updateState.buildStatus == UpdateBuildStatus.ERROR) {
+                    MaterialTheme.colorScheme.error
+                } else {
+                    MaterialTheme.colorScheme.onSurfaceVariant
+                },
+                modifier = Modifier.testTag("update_status_detail")
             )
 
             HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.4f))
@@ -180,7 +207,7 @@ fun AppUpdatesSectionCard(
                 }
             }
 
-            // Download / Verification / Install State Panel
+            // Download / Extraction / Verification / Install State Panel
             when (val dl = updateState.downloadState) {
                 UpdateDownloadState.Idle -> {
                     val manifest = updateState.availableManifest
@@ -192,7 +219,7 @@ fun AppUpdatesSectionCard(
                                 .defaultMinSize(minHeight = 48.dp)
                                 .testTag("update_download_button")
                         ) {
-                            Text("Download Verified Update v${manifest.versionName}")
+                            Text("Download Update v${manifest.versionName}")
                         }
                     }
                 }
@@ -225,6 +252,16 @@ fun AppUpdatesSectionCard(
                         ) {
                             Text("Cancel Download")
                         }
+                    }
+                }
+                is UpdateDownloadState.Extracting -> {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                        Text(
+                            "Safely extracting APK from ${dl.archiveName}...",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
                     }
                 }
                 UpdateDownloadState.Verifying -> {
@@ -263,6 +300,16 @@ fun AppUpdatesSectionCard(
                                 Text("Install Update")
                             }
                         }
+                    }
+                }
+                is UpdateDownloadState.Installing -> {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                        Text(
+                            "Opening Android Package Installer for v${dl.versionName}...",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
                     }
                 }
                 is UpdateDownloadState.PermissionRequired -> {
@@ -329,6 +376,70 @@ fun AppUpdatesSectionCard(
                 }
             }
 
+            // Update Diagnostics section (Section 10)
+            HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.4f))
+            TextButton(
+                onClick = { diagnosticsExpanded = !diagnosticsExpanded },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .defaultMinSize(minHeight = 48.dp)
+                    .testTag("update_diagnostics_toggle")
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "Update Diagnostics",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    Icon(
+                        imageVector = if (diagnosticsExpanded) Icons.Default.KeyboardArrowUp else Icons.Default.KeyboardArrowDown,
+                        contentDescription = if (diagnosticsExpanded) "Collapse diagnostics" else "Expand diagnostics",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+
+            if (diagnosticsExpanded) {
+                Surface(
+                    shape = MaterialTheme.shapes.small,
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("update_diagnostics_panel")
+                ) {
+                    Column(
+                        modifier = Modifier.padding(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        UpdateInfoRow("Installed commit SHA", updateState.installedSourceCommit.ifBlank { "unknown" }, mono = true)
+                        UpdateInfoRow("Latest source commit SHA", updateState.latestSourceCommit.ifBlank { "unknown" }, mono = true)
+                        UpdateInfoRow("Latest built commit SHA", updateState.latestBuiltCommit.ifBlank { "unknown" }, mono = true)
+                        UpdateInfoRow("GitHub Actions build", updateState.githubBuildStatus)
+                        UpdateInfoRow("Manifest status", updateState.manifestStatus)
+                        UpdateInfoRow("Artifact format", updateState.artifactFormat)
+                        UpdateInfoRow("APK available", if (updateState.apkAvailable) "Yes" else "No")
+                        UpdateInfoRow(
+                            "APK versionCode",
+                            updateState.availableVersionCode?.toString() ?: "None"
+                        )
+                        UpdateInfoRow("Checksum verification", updateState.checksumVerificationStatus)
+                        UpdateInfoRow("Signing verification", updateState.signingVerificationStatus)
+                        UpdateInfoRow("Prompt decision", updateState.promptDecisionReason)
+                        if (updateState.buildErrorDetail.isNotBlank()) {
+                            Text(
+                                text = "Build error: ${updateState.buildErrorDetail}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.error
+                            )
+                        }
+                    }
+                }
+            }
+
             // Post-update verification & cleanup status
             if (updateState.postUpdateStatus != PostUpdateVerificationStatus.NONE || updateState.lastCleanupSummary.isNotBlank()) {
                 HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.4f))
@@ -387,23 +498,32 @@ fun AppUpdatesSectionCard(
 fun UpdateAvailableDialog(
     installedVersionName: String,
     installedVersionCode: Int,
+    installedSourceCommit: String = "",
+    changedFileCount: Int = 0,
     manifest: UpdateManifest,
     onDownloadUpdate: () -> Unit,
     onLater: () -> Unit
 ) {
     AlertDialog(
         onDismissRequest = onLater,
-        title = { Text("QuizPilot Update Available") },
+        title = { Text("Update Available") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 UpdateInfoRow("Current version", "v$installedVersionName ($installedVersionCode)")
                 UpdateInfoRow("New version", "v${manifest.versionName} (${manifest.versionCode})")
-                UpdateInfoRow("Source commit", manifest.commit.take(12), mono = true)
-                if (manifest.buildTimestamp.isNotBlank()) {
-                    UpdateInfoRow("Build completed", manifest.buildTimestamp)
+                if (installedSourceCommit.isNotBlank()) {
+                    UpdateInfoRow("Installed commit", installedSourceCommit.take(12), mono = true)
+                }
+                UpdateInfoRow("Available commit", manifest.commit.take(12), mono = true)
+                val countValue = if (changedFileCount > 0) changedFileCount else manifest.changedFileCount
+                if (countValue > 0) {
+                    UpdateInfoRow("Changed files", "$countValue file${if (countValue == 1) "" else "s"}")
                 }
                 if (manifest.changedFilesSummary.isNotBlank()) {
-                    UpdateInfoRow("Changed files", manifest.changedFilesSummary)
+                    UpdateInfoRow("Changes summary", manifest.changedFilesSummary)
+                }
+                if (manifest.buildTimestamp.isNotBlank()) {
+                    UpdateInfoRow("Build completed", manifest.buildTimestamp)
                 }
                 if (manifest.description.isNotBlank()) {
                     Text(
@@ -413,7 +533,11 @@ fun UpdateAvailableDialog(
                     )
                 }
                 Text(
-                    text = "This build has passed automated tests and checksum/signing verification. Your settings, API keys, and history will be preserved.",
+                    text = if (manifest.isZipArtifact) {
+                        "Verified ZIP release (single APK inside). QuizPilot will verify ZIP checksum, extract safely, check signature, and preserve your API keys, settings, and history."
+                    } else {
+                        "This build has passed automated tests and checksum/signing verification. Your settings, API keys, and history will be preserved."
+                    },
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.tertiary
                 )

@@ -1,11 +1,11 @@
 {
-  "status": "not_published",
-  "commit": "",
+  "status": "ready",
+  "commit": "c24484e9998ef1ffeca1e35df5e517036ce49ba9",
   "versionCode": 1,
   "versionName": "1.0",
-  "apkUrl": "",
-  "sha256": "",
-  "buildTimestamp": "",
-  "changedFilesSummary": "",
-  "description": "Updated automatically by GitHub Actions after a verified, signed build completes."
+  "apkUrl": "https://github.com/hellogamer10/QuizPilot/releases/download/build-v1-c24484e/QuizPilot-v1.0-c24484e.apk",
+  "sha256": "0cc5b4fa75864061c6759db1e537e35c6f770ebeac5827424333d0b8d1ed56a4",
+  "buildTimestamp": "2026-12-19T10:43:34Z",
+  "changedFilesSummary": "1 source file(s) changed: .github/workflows/android-apk.yml",
+  "description": "Verified debug-signed build from commit c24484e."
 }

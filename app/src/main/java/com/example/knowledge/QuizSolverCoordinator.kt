@@ -76,7 +76,8 @@ object QuizSolverCoordinator {
         settings: AppSettings? = null,
         historyRepository: HistoryRepository? = null,
         aiProviderManager: AiProviderManager? = null,
-        forceFresh: Boolean = false
+        forceFresh: Boolean = false,
+        selectionZoneKey: String? = null
     ): MathSolveResult {
         val cleanedRaw = OcrTextCleaner.cleanPreservingMeaning(rawInput)
         if (cleanedRaw.isBlank()) {
@@ -95,7 +96,7 @@ object QuizSolverCoordinator {
         )
 
         val classified = SubjectClassifier.classify(cleanedRaw, selectedSubjectOverride)
-        val fingerprint = QuestionFingerprint.compute(classified, selectedSubjectOverride)
+        val fingerprint = QuestionFingerprint.compute(classified, selectedSubjectOverride, selectionZoneKey)
         val modeKey = if (offlineOnlyMode) "OFFLINE" else "ONLINE"
 
         // Unlabeled diagram / chart check
@@ -126,6 +127,7 @@ object QuizSolverCoordinator {
                             cached.verificationStatus == VerificationStatus.LOCAL_AND_ONLINE_VERIFIED
                         if (!offlineOnlyMode || cachedWasOfflineCapable || classified.isMathematicalOrNumerical) {
                             cached.solution?.let { sol ->
+                                ApiUsageTracker.recordCachedReuse()
                                 return sol.copy(
                                     rawInput = rawInput,
                                     source = source,
@@ -138,6 +140,7 @@ object QuizSolverCoordinator {
                     QuestionLifecycleState.FAILED -> {
                         val sameMode = cached.offlineOnlyMode == offlineOnlyMode
                         if (sameMode) {
+                            ApiUsageTracker.recordDedupPrevented()
                             return MathSolveResult.Failure(
                                 rawInput = rawInput,
                                 interpretedExpression = classified.cleanedQuestion,
@@ -398,7 +401,11 @@ object QuizSolverCoordinator {
         }
 
         // 3. Multi-source public Open Knowledge Router (Wikipedia, Wikidata, DBpedia, OpenLibrary, WorldBank, NASA, EuropePMC, OpenAlex)
+        ApiUsageTracker.recordRequest("Open Knowledge")
         val publicResult = PublicKnowledgeRouter.lookupAndVerify(rawInput, classified, source, confidence)
+        if (publicResult is MathSolveResult.Failure) {
+            ApiUsageTracker.recordErrorOrRetry()
+        }
         val taggedResult = when (publicResult) {
             is MathSolveResult.Success -> publicResult.copy(fingerprint = fingerprint)
             is MathSolveResult.Failure -> publicResult.copy(fingerprint = fingerprint)
@@ -426,9 +433,17 @@ object QuizSolverCoordinator {
         settings: AppSettings? = null,
         historyRepository: HistoryRepository? = null,
         aiProviderManager: AiProviderManager? = null,
-        forceFresh: Boolean = false
+        forceFresh: Boolean = false,
+        respectSelectionBounds: Boolean = false,
+        selectionZoneKey: String? = null
     ): OcrSolveOutcome {
-        val detection = MainQuestionDetector.detectMainQuestion(lines, frameWidth, frameHeight, lineConfidences)
+        val detection = MainQuestionDetector.detectMainQuestion(
+            lines = lines,
+            frameWidth = frameWidth,
+            frameHeight = frameHeight,
+            lineConfidences = lineConfidences,
+            respectSelectionBounds = respectSelectionBounds
+        )
         when (detection) {
             is MainQuestionSelection.Ambiguous -> {
                 return OcrSolveOutcome.Ambiguous(detection.candidates)
@@ -446,7 +461,8 @@ object QuizSolverCoordinator {
                     settings = settings,
                     historyRepository = historyRepository,
                     aiProviderManager = aiProviderManager,
-                    forceFresh = forceFresh
+                    forceFresh = forceFresh,
+                    selectionZoneKey = selectionZoneKey
                 )
                 if (solved is MathSolveResult.Success) {
                     return OcrSolveOutcome.Solved(
@@ -477,7 +493,8 @@ object QuizSolverCoordinator {
                             settings = settings,
                             historyRepository = historyRepository,
                             aiProviderManager = aiProviderManager,
-                            forceFresh = forceFresh
+                            forceFresh = forceFresh,
+                            selectionZoneKey = selectionZoneKey
                         )
                         if (reSolved is MathSolveResult.Success) {
                             return OcrSolveOutcome.Solved(
@@ -514,7 +531,8 @@ object QuizSolverCoordinator {
                         settings = settings,
                         historyRepository = historyRepository,
                         aiProviderManager = aiProviderManager,
-                        forceFresh = forceFresh
+                        forceFresh = forceFresh,
+                        selectionZoneKey = selectionZoneKey
                     )
                     if (res is MathSolveResult.Success) {
                         return OcrSolveOutcome.Solved(listOf(topMath.copy(solution = res)), res)

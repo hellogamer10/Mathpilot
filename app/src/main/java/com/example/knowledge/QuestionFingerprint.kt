@@ -11,7 +11,8 @@ internal object QuestionFingerprint {
 
     fun compute(
         classified: ClassifiedQuestion,
-        overrideSubject: SubjectCategory = SubjectCategory.AUTO
+        overrideSubject: SubjectCategory = SubjectCategory.AUTO,
+        selectionZoneKey: String? = null
     ): String {
         val effectiveSubject = if (overrideSubject != SubjectCategory.AUTO) {
             overrideSubject
@@ -23,8 +24,9 @@ internal object QuestionFingerprint {
             .map { "${it.label.uppercase()}:${normalizeTextForHash(it.text)}" }
             .sorted()
             .joinToString("|")
+        val zonePart = selectionZoneKey?.takeIf { it.isNotBlank() && it != "FULL" } ?: "FULL"
 
-        val canonical = "${effectiveSubject.name}::$normalizedStem::$normalizedOpts"
+        val canonical = "${effectiveSubject.name}::$zonePart::$normalizedStem::$normalizedOpts"
         return sha256Hex(canonical)
     }
 

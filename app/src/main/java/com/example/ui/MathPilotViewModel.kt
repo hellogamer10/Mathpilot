@@ -9,6 +9,8 @@ import com.example.data.HistoryEntry
 import com.example.data.ThemeMode
 import com.example.knowledge.AiProviderId
 import com.example.knowledge.ApiHealthCheckProgress
+import com.example.knowledge.ApiUsageSnapshot
+import com.example.knowledge.ApiUsageTracker
 import com.example.knowledge.NetworkConnectivityMonitor
 import com.example.knowledge.ProviderUiState
 import com.example.knowledge.QuestionCandidate
@@ -52,9 +54,18 @@ class MathPilotViewModel(application: Application) : AndroidViewModel(applicatio
     val healthProgress: StateFlow<ApiHealthCheckProgress> = aiManager.healthProgress
     val checkingKeyIds: StateFlow<Set<String>> = aiManager.checkingKeyIds
     val updateUiState: StateFlow<UpdateUiState> = updateManager.uiState
+    val apiUsageSnapshot: StateFlow<ApiUsageSnapshot> = ApiUsageTracker.snapshot
 
     val cachedQuestionCount: StateFlow<Int> = historyRepo.observeCacheCount()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 0)
+
+    init {
+        ApiUsageTracker.attach(application)
+    }
+
+    fun resetApiUsageStats() {
+        ApiUsageTracker.reset()
+    }
 
     private val _isInternetConnected = MutableStateFlow(NetworkConnectivityMonitor.isConnected(app))
     val isInternetConnected: StateFlow<Boolean> = _isInternetConnected.asStateFlow()

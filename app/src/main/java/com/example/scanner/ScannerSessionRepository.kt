@@ -32,7 +32,11 @@ data class ScannerUiSnapshot(
     val detectedHighlights: List<String> = emptyList(),
     val statusDetail: String? = null,
     val lastSelectedAnswer: String? = null,
-    val lastScanAtMillis: Long? = null
+    val lastScanAtMillis: Long? = null,
+    val lastOcrConfidence: Float? = null,
+    val lastOcrWarning: String? = null,
+    val activeSelectionMode: SelectionMode = SelectionMode.NONE,
+    val needsQuestionConfirmation: Boolean = false
 )
 
 /**
@@ -185,9 +189,40 @@ class ScannerSessionRepository {
         }
     }
 
+    fun updateOcrMetadata(confidence: Float?, warning: String?, needsConfirmation: Boolean) {
+        _snapshot.update {
+            it.copy(
+                lastOcrConfidence = confidence,
+                lastOcrWarning = warning,
+                needsQuestionConfirmation = needsConfirmation
+            )
+        }
+    }
+
+    fun updateSelectionMode(mode: SelectionMode) {
+        _snapshot.update { it.copy(activeSelectionMode = mode) }
+    }
+
+    fun publishAnswerNotHere() {
+        _snapshot.update {
+            it.copy(
+                status = ScannerStatus.NO_QUESTION_DETECTED,
+                latestResult = null,
+                lastFailure = null,
+                ambiguousCandidates = emptyList(),
+                detectedHighlights = emptyList(),
+                statusDetail = SelectionZoneManager.ANSWER_NOT_HERE_MESSAGE,
+                lastScanAtMillis = System.currentTimeMillis()
+            )
+        }
+    }
+
     fun trimTransientState() {
         _snapshot.update {
-            it.copy(detectedHighlights = emptyList())
+            it.copy(
+                detectedHighlights = emptyList(),
+                ambiguousCandidates = emptyList()
+            )
         }
     }
 }

@@ -23,6 +23,7 @@ internal object SolveDeduplicator {
         val created = CompletableDeferred<MathSolveResult>()
         val existing = inFlight.putIfAbsent(compositeKey, created)
         if (existing != null) {
+            ApiUsageTracker.recordDedupPrevented()
             return existing.await()
         }
 

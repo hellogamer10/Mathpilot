@@ -17,6 +17,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withTimeoutOrNull
 import java.lang.ref.WeakReference
 import kotlin.coroutines.resume
 import kotlin.math.max
@@ -56,9 +57,13 @@ object AccessibilityServiceState {
         return enabled.split(':').any { it.equals(expected, ignoreCase = true) }
     }
 
-    suspend fun tapAt(screenX: Float, screenY: Float): Boolean {
+    suspend fun tapAt(
+        screenX: Float,
+        screenY: Float,
+        overlayScreenRects: List<Rect> = emptyList()
+    ): Boolean {
         val service = serviceRef?.get() ?: return false
-        return service.dispatchTapWithFallback(screenX, screenY)
+        return service.dispatchTapWithFallback(screenX, screenY, overlayScreenRects)
     }
 
     fun findAndClickAnswerNode(
@@ -103,8 +108,24 @@ class MathPilotAccessibilityService : AccessibilityService() {
         super.onDestroy()
     }
 
-    suspend fun dispatchTapWithFallback(screenX: Float, screenY: Float): Boolean {
-        if (screenX < 0f || screenY < 0f) return false
+    suspend fun dispatchTapWithFallback(
+        screenX: Float,
+        screenY: Float,
+        overlayScreenRects: List<Rect> = emptyList()
+    ): Boolean {
+        if (!screenX.isFinite() || !screenY.isFinite() || screenX < 0f || screenY < 0f) return false
+        val dm = resources.displayMetrics
+        if (dm.widthPixels > 0 && dm.heightPixels > 0) {
+            if (screenX >= dm.widthPixels.toFloat() || screenY >= dm.heightPixels.toFloat()) {
+                return false
+            }
+        }
+        val xi = screenX.toInt()
+        val yi = screenY.toInt()
+        if (overlayScreenRects.any { it.contains(xi, yi) }) {
+            // Never tap through QuizPilot's own floating controls.
+            return false
+        }
 
         val candidateRoots = collectExternalAppRoots()
         val activeRoot = rootInActiveWindow
@@ -114,14 +135,13 @@ class MathPilotAccessibilityService : AccessibilityService() {
             return false
         }
 
-        // First try a coordinate-based Accessibility node click only if gesture fails,
-        // OR if dispatchGesture succeeds directly on screen coordinates.
+        // Guard against Android dropping GestureResultCallback (which previously stalled scanning forever).
         val gestureSucceeded = dispatchTapGesture(screenX, screenY)
         if (gestureSucceeded) return true
 
         val rootsToTry = if (candidateRoots.isNotEmpty()) candidateRoots else listOfNotNull(activeRoot)
         for (root in rootsToTry) {
-            if (clickClickableNodeAt(root, screenX.toInt(), screenY.toInt())) {
+            if (clickClickableNodeAt(root, xi, yi)) {
                 return true
             }
         }
@@ -133,24 +153,32 @@ class MathPilotAccessibilityService : AccessibilityService() {
         val stroke = GestureDescription.StrokeDescription(path, 0L, 60L)
         val gesture = GestureDescription.Builder().addStroke(stroke).build()
 
-        return suspendCancellableCoroutine { cont ->
-            val dispatched = dispatchGesture(
-                gesture,
-                object : GestureResultCallback() {
-                    override fun onCompleted(gestureDescription: GestureDescription?) {
-                        if (cont.isActive) cont.resume(true)
-                    }
+        return withTimeoutOrNull(GESTURE_CALLBACK_TIMEOUT_MS) {
+            suspendCancellableCoroutine { cont ->
+                val dispatched = runCatching {
+                    dispatchGesture(
+                        gesture,
+                        object : GestureResultCallback() {
+                            override fun onCompleted(gestureDescription: GestureDescription?) {
+                                if (cont.isActive) cont.resume(true)
+                            }
 
-                    override fun onCancelled(gestureDescription: GestureDescription?) {
-                        if (cont.isActive) cont.resume(false)
-                    }
-                },
-                mainHandler
-            )
-            if (!dispatched && cont.isActive) {
-                cont.resume(false)
+                            override fun onCancelled(gestureDescription: GestureDescription?) {
+                                if (cont.isActive) cont.resume(false)
+                            }
+                        },
+                        mainHandler
+                    )
+                }.getOrDefault(false)
+                if (!dispatched && cont.isActive) {
+                    cont.resume(false)
+                }
             }
-        }
+        } ?: false
+    }
+
+    companion object {
+        private const val GESTURE_CALLBACK_TIMEOUT_MS = 800L
     }
 
     fun clickMatchingAnswerNode(

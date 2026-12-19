@@ -40,9 +40,11 @@ import com.example.data.AppSettings
 import com.example.data.ThemeMode
 import com.example.knowledge.AiProviderId
 import com.example.knowledge.ApiHealthCheckProgress
+import com.example.knowledge.ApiUsageSnapshot
 import com.example.knowledge.ProviderUiState
 import com.example.ui.components.ApiHealthDashboardCard
 import com.example.ui.components.ApiSetupGuideCard
+import com.example.ui.components.ApiUsageDashboardCard
 import com.example.ui.components.AppUpdatesSectionCard
 import com.example.ui.components.QuestionCacheCard
 import com.example.updater.UpdateUiState
@@ -59,6 +61,8 @@ fun SettingsScreen(
     healthProgress: ApiHealthCheckProgress = ApiHealthCheckProgress(),
     checkingKeyIds: Set<String> = emptySet(),
     cachedQuestionCount: Int = 0,
+    apiUsageSnapshot: ApiUsageSnapshot = ApiUsageSnapshot(),
+    onResetApiUsageStats: () -> Unit = {},
     onThemeModeChange: (ThemeMode) -> Unit,
     onScanIntervalChange: (Int) -> Unit,
     onOverlayEnabledChange: (Boolean) -> Unit,
@@ -302,6 +306,14 @@ fun SettingsScreen(
                 cacheExpiryHours = settings.cacheExpiryHours,
                 onExpiryChange = onCacheExpiryChange,
                 onClearCache = onClearCacheClick,
+                modifier = Modifier.widthIn(max = 640.dp)
+            )
+        }
+
+        item(key = "settings_api_usage") {
+            ApiUsageDashboardCard(
+                usage = apiUsageSnapshot,
+                onResetStats = onResetApiUsageStats,
                 modifier = Modifier.widthIn(max = 640.dp)
             )
         }

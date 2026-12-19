@@ -541,6 +541,7 @@ class AiProviderManager(private val keyStore: SecureKeyStore) {
             buildStrictEducationalPrompt(question, classified, mathVerificationOnly)
         }
 
+        ApiUsageTracker.recordRequest(meta.provider.displayName)
         val resp = ProviderApiClients.executeGeneration(
             provider = meta.provider,
             apiKey = apiKey,
@@ -552,6 +553,7 @@ class AiProviderManager(private val keyStore: SecureKeyStore) {
             val parsedText = ProviderApiClients.extractAnswerText(meta.provider, resp.body)
             val quotaInfo = ProviderApiClients.extractQuotaSummary(resp.headers)
             if (parsedText.isNullOrBlank()) {
+                ApiUsageTracker.recordErrorOrRetry()
                 return providerFailure(rawOverride, classified, QuizErrorType.NO_RELIABLE_ANSWER, "${meta.provider.displayName} (${meta.label}) returned an empty response.")
             }
             val prevTier = keyHealthMap[meta.id]?.freeTierStatus ?: FreeTierStatus.UNVERIFIED
@@ -609,9 +611,11 @@ class AiProviderManager(private val keyStore: SecureKeyStore) {
         }
 
         if (meta.provider == AiProviderId.WOLFRAM_ALPHA && resp.statusCode == 501) {
+            ApiUsageTracker.recordErrorOrRetry()
             return providerFailure(rawOverride, classified, QuizErrorType.NO_RELIABLE_ANSWER, "Wolfram|Alpha could not interpret this query.")
         }
 
+        ApiUsageTracker.recordErrorOrRetry()
         val err = ProviderApiClients.classifyHttpError(meta.provider, resp, keyStore)
         val cooldownUntil = when (err.errorCode) {
             ApiErrorCode.RATE_LIMITED -> now + (err.retryAfterSeconds?.coerceIn(30L, 3600L) ?: 60L) * 1000L
@@ -1065,15 +1069,21 @@ class AiProviderManager(private val keyStore: SecureKeyStore) {
     }
 
     private fun markCheckStarted(keyId: String, settings: AppSettings): Boolean {
-        if (!inFlightKeyChecks.add(keyId)) return false
-        _checkingKeyIds.value = inFlightKeyChecks.toSet()
+        val snapshot = synchronized(inFlightKeyChecks) {
+            if (!inFlightKeyChecks.add(keyId)) return false
+            HashSet(inFlightKeyChecks)
+        }
+        _checkingKeyIds.value = snapshot
         refreshStates(settings)
         return true
     }
 
     private fun markCheckFinished(keyId: String, settings: AppSettings) {
-        inFlightKeyChecks.remove(keyId)
-        _checkingKeyIds.value = inFlightKeyChecks.toSet()
+        val snapshot = synchronized(inFlightKeyChecks) {
+            inFlightKeyChecks.remove(keyId)
+            HashSet(inFlightKeyChecks)
+        }
+        _checkingKeyIds.value = snapshot
         refreshStates(settings)
     }
 

@@ -322,7 +322,7 @@ class OverlayAndSelectionTest {
                 controller.updateState(resultSnap)
                 relayoutOverlay()
                 dispatchTapOnView(pillDismissBtn, i)
-                if ((pillDismissBtn.parent as? View)?.visibility == View.GONE) {
+                if (controller.pillContainer?.visibility == View.GONE) {
                     pillDismissedCount++
                 }
             }

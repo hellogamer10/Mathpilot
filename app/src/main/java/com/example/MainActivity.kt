@@ -119,15 +119,25 @@ private val Destinations = listOf(
 class MainActivity : ComponentActivity() {
 
     private var pendingOpenResult by mutableStateOf(false)
+    private var pendingEditQuery by mutableStateOf<String?>(null)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         pendingOpenResult = intent?.getBooleanExtra(FloatingOverlayController.EXTRA_OPEN_RESULT, false) == true
+        pendingEditQuery = intent?.getStringExtra(FloatingOverlayController.EXTRA_EDIT_QUERY)
 
         setContent {
             val viewModel: MathPilotViewModel = viewModel()
             val settings by viewModel.settings.collectAsStateWithLifecycle()
+
+            LaunchedEffect(pendingEditQuery) {
+                val q = pendingEditQuery
+                if (!q.isNullOrBlank()) {
+                    viewModel.updateManualInput(q)
+                    pendingEditQuery = null
+                }
+            }
 
             MathPilotTheme(themeMode = settings.themeMode) {
                 MathPilotRoot(
@@ -144,6 +154,9 @@ class MainActivity : ComponentActivity() {
         setIntent(intent)
         if (intent.getBooleanExtra(FloatingOverlayController.EXTRA_OPEN_RESULT, false)) {
             pendingOpenResult = true
+        }
+        intent.getStringExtra(FloatingOverlayController.EXTRA_EDIT_QUERY)?.takeIf { it.isNotBlank() }?.let {
+            pendingEditQuery = it
         }
     }
 }
@@ -175,6 +188,7 @@ fun MathPilotRoot(
     val checkingKeyIds by viewModel.checkingKeyIds.collectAsStateWithLifecycle()
     val updateUiState by viewModel.updateUiState.collectAsStateWithLifecycle()
     val cachedQuestionCount by viewModel.cachedQuestionCount.collectAsStateWithLifecycle()
+    val apiUsageSnapshot by viewModel.apiUsageSnapshot.collectAsStateWithLifecycle()
     val isInternetConnected by viewModel.isInternetConnected.collectAsStateWithLifecycle()
 
     val accessibilityConnected by AccessibilityServiceState.isConnected.collectAsStateWithLifecycle()
@@ -511,6 +525,11 @@ fun MathPilotRoot(
                             healthProgress = healthProgress,
                             checkingKeyIds = checkingKeyIds,
                             cachedQuestionCount = cachedQuestionCount,
+                            apiUsageSnapshot = apiUsageSnapshot,
+                            onResetApiUsageStats = {
+                                viewModel.resetApiUsageStats()
+                                Toast.makeText(context, "API usage stats reset", Toast.LENGTH_SHORT).show()
+                            },
                             onThemeModeChange = viewModel::setThemeMode,
                             onScanIntervalChange = viewModel::setScanIntervalSeconds,
                             onOverlayEnabledChange = viewModel::setOverlayEnabled,

@@ -1,0 +1,419 @@
+package com.example.scanner
+
+import android.content.Context
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.DashPathEffect
+import android.graphics.Paint
+import android.graphics.RectF
+import android.graphics.Typeface
+import android.util.TypedValue
+import android.view.Gravity
+import android.view.MotionEvent
+import android.view.View
+import android.widget.FrameLayout
+import android.widget.LinearLayout
+import android.widget.TextView
+import kotlin.math.abs
+import kotlin.math.max
+import kotlin.math.min
+
+/**
+ * Full-screen helper overlay for drawing, previewing, and editing ONE full rectangular OCR selection zone.
+ *
+ * - Locked indicator mode: non-touchable; renders crisp L-shaped corner brackets:
+ *   - GREEN (#22C55E) for Permanent mode
+ *   - RED (#EF4444) for Temporary mode
+ * - Draw mode: user drags a single continuous rectangle, then taps Permanent (Green) or Temporary (Red).
+ * - Edit mode: user drags the interior to move or any corner handle to resize the existing rectangle.
+ */
+class SelectionOverlayView(
+    context: Context,
+    private val onModeChosen: (rect: RectF, screenW: Int, screenH: Int, mode: SelectionMode) -> Unit,
+    private val onEditSaved: (rect: RectF, screenW: Int, screenH: Int) -> Unit,
+    private val onCancelled: () -> Unit
+) : FrameLayout(context) {
+
+    private enum class DragHandle {
+        NONE, DRAW_NEW, MOVE_BODY, TOP_LEFT, TOP_RIGHT, BOTTOM_LEFT, BOTTOM_RIGHT
+    }
+
+    private var interactive: Boolean = false
+    private var editingExisting: Boolean = false
+    private var activeZone: SelectionZone? = null
+    private val workingRect = RectF()
+    private var hasWorkingRect = false
+    private var dragHandle = DragHandle.NONE
+    private var anchorX = 0f
+    private var anchorY = 0f
+    private var lastMoveX = 0f
+    private var lastMoveY = 0f
+
+    private val density = context.resources.displayMetrics.density
+    private fun dp(v: Float): Float = v * density
+    private fun dpInt(v: Float): Int = (v * density).toInt()
+
+    private val scrimPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.argb(65, 10, 14, 24)
+        style = Paint.Style.FILL
+    }
+    private val dimBoxPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.argb(18, 255, 255, 255)
+        style = Paint.Style.FILL
+    }
+    private val outlinePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = dp(2f)
+    }
+    private val dashedOutlinePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = dp(2f)
+        pathEffect = DashPathEffect(floatArrayOf(dp(8f), dp(5f)), 0f)
+    }
+    private val cornerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = dp(4.5f)
+        strokeCap = Paint.Cap.ROUND
+        strokeJoin = Paint.Join.ROUND
+    }
+    private val handleFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+        color = Color.WHITE
+    }
+    private val badgeBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+    }
+    private val badgeTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.WHITE
+        textSize = dp(10.5f)
+        typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+    }
+
+    private val drawSurface: View
+    private val actionBar: LinearLayout
+    private val hintLabel: TextView
+    private val btnPermanent: TextView
+    private val btnTemporary: TextView
+    private val btnSaveEdit: TextView
+    private val btnRedraw: TextView
+    private val btnCancel: TextView
+
+    init {
+        setWillNotDraw(true)
+        isClickable = false
+        isFocusable = false
+
+        drawSurface = object : View(context) {
+            override fun onDraw(canvas: Canvas) {
+                super.onDraw(canvas)
+                renderRectangle(canvas, width, height)
+            }
+        }
+        addView(drawSurface, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+
+        hintLabel = TextView(context).apply {
+            text = "Drag one rectangle around the question & answers"
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(dpInt(12f), dpInt(6f), dpInt(12f), dpInt(6f))
+            setBackgroundColor(Color.argb(215, 15, 23, 42))
+            visibility = GONE
+        }
+        addView(
+            hintLabel,
+            LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
+                gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+                topMargin = dpInt(52f)
+            }
+        )
+
+        actionBar = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dpInt(8f), dpInt(6f), dpInt(8f), dpInt(6f))
+            setBackgroundColor(Color.argb(235, 15, 23, 42))
+            visibility = GONE
+        }
+
+        btnPermanent = makePillButton("Permanent", COLOR_PERMANENT_GREEN) {
+            if (hasWorkingRect && width > 0 && height > 0) {
+                onModeChosen(RectF(workingRect), width, height, SelectionMode.PERMANENT)
+            }
+        }
+        btnTemporary = makePillButton("Temporary", COLOR_TEMPORARY_RED) {
+            if (hasWorkingRect && width > 0 && height > 0) {
+                onModeChosen(RectF(workingRect), width, height, SelectionMode.TEMPORARY)
+            }
+        }
+        btnSaveEdit = makePillButton("Save", Color.parseColor("#3B82F6")) {
+            if (hasWorkingRect && width > 0 && height > 0) {
+                onEditSaved(RectF(workingRect), width, height)
+            }
+        }
+        btnRedraw = makePillButton("Redraw", Color.parseColor("#475569")) {
+            editingExisting = false
+            hasWorkingRect = false
+            workingRect.setEmpty()
+            syncActionButtons()
+            hintLabel.text = "Drag one rectangle around the question & answers"
+            drawSurface.invalidate()
+        }
+        btnCancel = makePillButton("Cancel", Color.parseColor("#334155")) {
+            onCancelled()
+        }
+
+        actionBar.addView(btnPermanent)
+        actionBar.addView(btnTemporary)
+        actionBar.addView(btnSaveEdit)
+        actionBar.addView(btnRedraw)
+        actionBar.addView(btnCancel)
+
+        addView(
+            actionBar,
+            LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
+                gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+                bottomMargin = dpInt(64f)
+            }
+        )
+    }
+
+    private fun makePillButton(label: String, bgColor: Int, onClick: () -> Unit): TextView {
+        return TextView(context).apply {
+            text = label
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+            minHeight = dpInt(40f)
+            setPadding(dpInt(10f), dpInt(6f), dpInt(10f), dpInt(6f))
+            setBackgroundColor(bgColor)
+            val lp = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                marginStart = dpInt(4f)
+                marginEnd = dpInt(4f)
+            }
+            layoutParams = lp
+            setOnClickListener { onClick() }
+        }
+    }
+
+    fun updateState(
+        zone: SelectionZone?,
+        drawMode: Boolean,
+        editMode: Boolean
+    ) {
+        val wasInteractive = interactive
+        val wasEditing = editingExisting
+        activeZone = zone
+        interactive = drawMode || editMode
+        editingExisting = editMode && zone != null
+
+        if (drawMode && (!wasInteractive || wasEditing)) {
+            hasWorkingRect = false
+            workingRect.setEmpty()
+            hintLabel.text = "Drag one rectangle around the question & answers"
+        } else if (editMode && zone != null && (!wasEditing || !hasWorkingRect)) {
+            if (width > 0 && height > 0) {
+                workingRect.set(zone.toScreenRectF(width, height))
+                hasWorkingRect = true
+            }
+            hintLabel.text = "Drag corners to resize or box to move"
+        } else if (!interactive) {
+            hasWorkingRect = false
+            workingRect.setEmpty()
+        }
+
+        hintLabel.visibility = if (interactive) VISIBLE else GONE
+        actionBar.visibility = if (interactive) VISIBLE else GONE
+        syncActionButtons()
+        drawSurface.invalidate()
+    }
+
+    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+        super.onSizeChanged(w, h, oldw, oldh)
+        if (editingExisting && activeZone != null && w > 0 && h > 0) {
+            workingRect.set(activeZone!!.toScreenRectF(w, h))
+            hasWorkingRect = true
+        }
+        drawSurface.invalidate()
+    }
+
+    private fun syncActionButtons() {
+        btnPermanent.visibility = if (interactive && !editingExisting && hasWorkingRect) VISIBLE else GONE
+        btnTemporary.visibility = if (interactive && !editingExisting && hasWorkingRect) VISIBLE else GONE
+        btnSaveEdit.visibility = if (interactive && editingExisting && hasWorkingRect) VISIBLE else GONE
+        btnRedraw.visibility = if (interactive && hasWorkingRect) VISIBLE else GONE
+        btnCancel.visibility = if (interactive) VISIBLE else GONE
+    }
+
+    override fun onTouchEvent(event: MotionEvent): Boolean {
+        if (!interactive) return false
+        val x = event.x.coerceIn(0f, width.toFloat().coerceAtLeast(1f))
+        val y = event.y.coerceIn(0f, height.toFloat().coerceAtLeast(1f))
+
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                anchorX = x
+                anchorY = y
+                lastMoveX = x
+                lastMoveY = y
+                dragHandle = if (hasWorkingRect) detectHandle(x, y) else DragHandle.DRAW_NEW
+                if (dragHandle == DragHandle.DRAW_NEW) {
+                    workingRect.set(x, y, x, y)
+                    hasWorkingRect = false
+                }
+                drawSurface.invalidate()
+                return true
+            }
+            MotionEvent.ACTION_MOVE -> {
+                val dx = x - lastMoveX
+                val dy = y - lastMoveY
+                lastMoveX = x
+                lastMoveY = y
+                when (dragHandle) {
+                    DragHandle.DRAW_NEW -> {
+                        workingRect.set(min(anchorX, x), min(anchorY, y), max(anchorX, x), max(anchorY, y))
+                        hasWorkingRect = workingRect.width() > dp(24f) && workingRect.height() > dp(24f)
+                    }
+                    DragHandle.MOVE_BODY -> {
+                        val w = workingRect.width()
+                        val h = workingRect.height()
+                        val nl = (workingRect.left + dx).coerceIn(0f, (width - w).coerceAtLeast(0f))
+                        val nt = (workingRect.top + dy).coerceIn(0f, (height - h).coerceAtLeast(0f))
+                        workingRect.set(nl, nt, nl + w, nt + h)
+                    }
+                    DragHandle.TOP_LEFT -> {
+                        workingRect.left = x.coerceIn(0f, workingRect.right - dp(36f))
+                        workingRect.top = y.coerceIn(0f, workingRect.bottom - dp(36f))
+                    }
+                    DragHandle.TOP_RIGHT -> {
+                        workingRect.right = x.coerceIn(workingRect.left + dp(36f), width.toFloat())
+                        workingRect.top = y.coerceIn(0f, workingRect.bottom - dp(36f))
+                    }
+                    DragHandle.BOTTOM_LEFT -> {
+                        workingRect.left = x.coerceIn(0f, workingRect.right - dp(36f))
+                        workingRect.bottom = y.coerceIn(workingRect.top + dp(36f), height.toFloat())
+                    }
+                    DragHandle.BOTTOM_RIGHT -> {
+                        workingRect.right = x.coerceIn(workingRect.left + dp(36f), width.toFloat())
+                        workingRect.bottom = y.coerceIn(workingRect.top + dp(36f), height.toFloat())
+                    }
+                    DragHandle.NONE -> Unit
+                }
+                syncActionButtons()
+                drawSurface.invalidate()
+                return true
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                if (dragHandle == DragHandle.DRAW_NEW) {
+                    hasWorkingRect = workingRect.width() > dp(28f) && workingRect.height() > dp(28f)
+                    if (hasWorkingRect) {
+                        hintLabel.text = "Choose Permanent (Green) or Temporary (Red)"
+                    }
+                }
+                dragHandle = DragHandle.NONE
+                syncActionButtons()
+                drawSurface.invalidate()
+                return true
+            }
+        }
+        return super.onTouchEvent(event)
+    }
+
+    private fun detectHandle(x: Float, y: Float): DragHandle {
+        val tol = dp(28f)
+        if (abs(x - workingRect.left) <= tol && abs(y - workingRect.top) <= tol) return DragHandle.TOP_LEFT
+        if (abs(x - workingRect.right) <= tol && abs(y - workingRect.top) <= tol) return DragHandle.TOP_RIGHT
+        if (abs(x - workingRect.left) <= tol && abs(y - workingRect.bottom) <= tol) return DragHandle.BOTTOM_LEFT
+        if (abs(x - workingRect.right) <= tol && abs(y - workingRect.bottom) <= tol) return DragHandle.BOTTOM_RIGHT
+        if (workingRect.contains(x, y)) return DragHandle.MOVE_BODY
+        return if (editingExisting) DragHandle.NONE else DragHandle.DRAW_NEW
+    }
+
+    private fun renderRectangle(canvas: Canvas, w: Int, h: Int) {
+        if (w <= 0 || h <= 0) return
+
+        val rect: RectF
+        val color: Int
+        val label: String
+
+        if (interactive) {
+            canvas.drawRect(0f, 0f, w.toFloat(), h.toFloat(), scrimPaint)
+            if (!hasWorkingRect && workingRect.width() < 4f) return
+            rect = workingRect
+            color = when {
+                editingExisting && activeZone?.mode == SelectionMode.PERMANENT -> COLOR_PERMANENT_GREEN
+                editingExisting && activeZone?.mode == SelectionMode.TEMPORARY -> COLOR_TEMPORARY_RED
+                else -> COLOR_DRAW_ACCENT
+            }
+            label = if (editingExisting) "EDIT ${activeZone?.mode?.displayLabel?.uppercase() ?: ""}" else "SELECTION"
+        } else {
+            val z = activeZone?.takeIf { it.isValid() } ?: return
+            rect = z.toScreenRectF(w, h)
+            color = if (z.mode == SelectionMode.PERMANENT) COLOR_PERMANENT_GREEN else COLOR_TEMPORARY_RED
+            label = if (z.mode == SelectionMode.PERMANENT) "PERM" else "TEMP"
+        }
+
+        // Single continuous rectangular box
+        canvas.drawRect(rect, dimBoxPaint)
+        outlinePaint.color = Color.argb(145, Color.red(color), Color.green(color), Color.blue(color))
+        if (interactive) {
+            dashedOutlinePaint.color = color
+            canvas.drawRect(rect, dashedOutlinePaint)
+        } else {
+            canvas.drawRect(rect, outlinePaint)
+        }
+
+        // Crisp L-shaped corners around ONE rectangle (no split boxes or gaps)
+        cornerPaint.color = color
+        val arm = dp(20f).coerceAtMost(min(rect.width(), rect.height()) * 0.42f)
+        // Top-left
+        canvas.drawLine(rect.left, rect.top, rect.left + arm, rect.top, cornerPaint)
+        canvas.drawLine(rect.left, rect.top, rect.left, rect.top + arm, cornerPaint)
+        // Top-right
+        canvas.drawLine(rect.right, rect.top, rect.right - arm, rect.top, cornerPaint)
+        canvas.drawLine(rect.right, rect.top, rect.right, rect.top + arm, cornerPaint)
+        // Bottom-left
+        canvas.drawLine(rect.left, rect.bottom, rect.left + arm, rect.bottom, cornerPaint)
+        canvas.drawLine(rect.left, rect.bottom, rect.left, rect.bottom - arm, cornerPaint)
+        // Bottom-right
+        canvas.drawLine(rect.right, rect.bottom, rect.right - arm, rect.bottom, cornerPaint)
+        canvas.drawLine(rect.right, rect.bottom, rect.right, rect.bottom - arm, cornerPaint)
+
+        // Corner drag knobs only during interactive draw/edit
+        if (interactive && hasWorkingRect) {
+            val r = dp(7f)
+            val corners = listOf(
+                rect.left to rect.top,
+                rect.right to rect.top,
+                rect.left to rect.bottom,
+                rect.right to rect.bottom
+            )
+            corners.forEach { (cx, cy) ->
+                canvas.drawCircle(cx, cy, r, handleFillPaint)
+                outlinePaint.color = color
+                canvas.drawCircle(cx, cy, r, outlinePaint)
+            }
+        }
+
+        // Compact badge at top-left edge inside or right above rect
+        val padH = dp(6f)
+        val tw = badgeTextPaint.measureText(label)
+        val bw = tw + padH * 2
+        val bh = dp(16f)
+        val by = if (rect.top - bh - dp(2f) >= 0f) rect.top - bh - dp(2f) else rect.top + dp(3f)
+        val bx = rect.left.coerceIn(0f, (w - bw).coerceAtLeast(0f))
+        badgeBgPaint.color = color
+        canvas.drawRoundRect(bx, by, bx + bw, by + bh, dp(4f), dp(4f), badgeBgPaint)
+        canvas.drawText(label, bx + padH, by + bh - dp(4f), badgeTextPaint)
+    }
+
+    companion object {
+        val COLOR_PERMANENT_GREEN: Int = Color.parseColor("#22C55E")
+        val COLOR_TEMPORARY_RED: Int = Color.parseColor("#EF4444")
+        val COLOR_DRAW_ACCENT: Int = Color.parseColor("#38BDF8")
+    }
+}

@@ -9,6 +9,7 @@ import android.content.res.ColorStateList
 import android.graphics.Color
 import android.graphics.PixelFormat
 import android.graphics.Rect
+import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.RippleDrawable
 import android.os.Build
@@ -26,6 +27,7 @@ import android.view.WindowManager
 import android.widget.ImageButton
 import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import com.example.MainActivity
@@ -34,6 +36,7 @@ import com.example.math.MathSolveResult
 import com.example.math.SubjectCategory
 import kotlin.math.abs
 import kotlin.math.hypot
+import kotlin.math.roundToInt
 
 internal data class OverlayTouchLogEvent(
     val controlId: String,
@@ -65,22 +68,29 @@ internal object OverlayTouchDiagnostics {
 }
 
 /**
- * Compact, horizontal, freely movable floating overlay built with native Android Views
+ * Compact, collapsible, freely movable floating overlay built with native Android Views
  * to keep RAM footprint tiny on 2 GB devices.
  *
- * Touch-to-action guarantees:
- * - Every interactive control directly owns a >= 48dp touch height inside the bar/pill (no stale TouchDelegates).
- * - Pointer-ID aware [DraggableOverlayContainer] tracks touch slop accurately across all clickable children
- *   (including the answer pill text column) without swallowing ordinary taps or firing clicks during drags.
- * - Per-gesture duplicate-callback guard prevents double-firing within one touch sequence without dropping
- *   rapid legitimate taps via global wall-clock lockouts.
- * - Monotonic state revision counter prevents deferred snapshots from overwriting button-triggered state changes.
+ * Key reliability improvements:
+ * - Uses FLAG_NOT_TOUCH_MODAL | FLAG_NOT_FOCUSABLE | FLAG_LAYOUT_IN_SCREEN so outside touches pass
+ *   through cleanly while respecting Android obscured-touch protections.
+ * - Eliminates stuck `isTouchInteractionActive` across cancelled gestures, focus changes, hide/show,
+ *   and window detachment (fixes the > 2 second interaction freeze).
+ * - Never imposes arbitrary wall-clock click lockouts; per-gesture sequence ID prevents only true
+ *   duplicate callbacks within the same touch event.
+ * - Remembers overlay position & collapsed state in SharedPreferences and clamps to screen bounds
+ *   after rotation or density changes.
+ * - Matched-width, wrapping, scrollable answer popup with Copy Ans, Copy Exp, Edit Q, Retry, Area,
+ *   and Close actions, plus OCR confidence & Permanent/Temporary selection indicators.
  */
 internal class FloatingOverlayController(
     private val context: Context,
     private val onScanNow: () -> Unit,
     private val onTogglePause: () -> Unit,
     private val onToggleOnlineOffline: () -> Unit = {},
+    private val onSelectAreaPressed: () -> Unit = {},
+    private val onEditAreaPressed: () -> Unit = {},
+    private val onRetryFailed: () -> Unit = {},
     private val onCloseOverlay: () -> Unit
 ) {
 
@@ -91,38 +101,64 @@ internal class FloatingOverlayController(
         private set
 
     private var dragHandleArea: View? = null
-    private var barContainer: LinearLayout? = null
+    internal var barContainer: LinearLayout? = null
+        private set
+    private var collapsedBubble: LinearLayout? = null
+    private var collapsedDot: View? = null
     private var statusDot: View? = null
     private var statusLabel: TextView? = null
     internal var modeToggleButton: TextView? = null
+        private set
+    internal var selectAreaButtonView: TextView? = null
         private set
     internal var scanButtonView: ImageButton? = null
         private set
     internal var pauseButtonView: ImageButton? = null
         private set
+    internal var collapseButtonView: ImageButton? = null
+        private set
     internal var openButtonView: ImageButton? = null
         private set
     internal var closeButtonView: ImageButton? = null
         private set
-    private var pillContainer: LinearLayout? = null
+
+    internal var pillContainer: LinearLayout? = null
+        private set
+    private var pillScrollView: ScrollView? = null
+    private var pillBadgeText: TextView? = null
     private var pillExprText: TextView? = null
     private var pillAnswerText: TextView? = null
+    private var pillExplanationText: TextView? = null
+    private var pillWarningText: TextView? = null
     internal var pillOpenButton: LinearLayout? = null
         private set
     internal var pillCopyButton: TextView? = null
+        private set
+    internal var pillCopyExpButton: TextView? = null
+        private set
+    internal var pillEditQButton: TextView? = null
+        private set
+    internal var pillRetryButton: TextView? = null
+        private set
+    internal var pillAreaButton: TextView? = null
         private set
     internal var pillDismissButton: ImageButton? = null
         private set
 
     private var currentAnswerForCopy: String? = null
+    private var currentExplanationForCopy: String? = null
+    private var currentQuestionForEdit: String? = null
     private var hapticsEnabled: Boolean = true
+    internal var isCollapsed: Boolean = false
+        private set
 
     @Volatile
     private var touchSequenceId: Long = 0L
     private val lastClickedTouchSeqByControl = HashMap<String, Long>()
 
     @Volatile
-    private var isTouchInteractionActive: Boolean = false
+    internal var isTouchInteractionActive: Boolean = false
+        private set
     private var stateRevision: Long = 0L
     private var pendingSnapshot: ScannerUiSnapshot? = null
     private var pendingSnapshotRevision: Long = -1L
@@ -159,14 +195,16 @@ internal class FloatingOverlayController(
         }
     }
 
-    /**
-     * Builds the overlay view hierarchy and initializes [layoutParams].
-     * Exposed internally so Robolectric tests can test click/drag reliability directly without system overlay IPC.
-     */
     @SuppressLint("ClickableViewAccessibility")
     internal fun buildOverlayViewTree(): Pair<LinearLayout, WindowManager.LayoutParams> {
+        SelectionZoneManager.attach(context)
+        val savedPrefs = SelectionZoneManager.overlayPrefs.value
+        isCollapsed = savedPrefs.isCollapsed
+
         val density = context.resources.displayMetrics.density
         fun dp(v: Int): Int = (v * density).toInt()
+        val (screenW, screenH) = getScreenBounds()
+        val maxPopupWidth = (screenW - dp(24)).coerceAtLeast(dp(220))
 
         val overlayWindowType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
@@ -175,17 +213,25 @@ internal class FloatingOverlayController(
             WindowManager.LayoutParams.TYPE_PHONE
         }
 
+        val initialX = if (savedPrefs.lastX != Int.MIN_VALUE) {
+            savedPrefs.lastX.coerceIn(0, (screenW - dp(80)).coerceAtLeast(0))
+        } else dp(12)
+        val initialY = if (savedPrefs.lastY != Int.MIN_VALUE) {
+            savedPrefs.lastY.coerceIn(0, (screenH - dp(64)).coerceAtLeast(0))
+        } else dp(84)
+
         val params = WindowManager.LayoutParams(
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.WRAP_CONTENT,
             overlayWindowType,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
                 WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.START
-            x = dp(16)
-            y = dp(96)
+            x = initialX
+            y = initialY
         }
 
         val container = DraggableOverlayContainer(context, params).apply {
@@ -193,47 +239,87 @@ internal class FloatingOverlayController(
             gravity = Gravity.START
         }
 
+        // ---- Collapsed compact bubble (QP + status dot) ----
+        val bubble = LinearLayout(context).apply {
+            tag = CTRL_COLLAPSE
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            minimumWidth = dp(52)
+            minimumHeight = dp(48)
+            setPadding(dp(10), dp(6), dp(10), dp(6))
+            isClickable = true
+            isFocusable = true
+            background = createPillRippleDrawable(dp(24).toFloat(), Color.parseColor("#E60F172A")).also {
+                (it.findDrawableByLayerId(android.R.id.background) as? GradientDrawable)
+                    ?.setStroke(dp(1), Color.parseColor("#804F8BFF"))
+            }
+            visibility = if (isCollapsed) View.VISIBLE else View.GONE
+            setOnClickListener { v ->
+                executeControlClick(CTRL_COLLAPSE, v) {
+                    setCollapsed(false)
+                }
+            }
+        }
+        val cDot = View(context).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(8), dp(8)).apply { marginEnd = dp(5) }
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(Color.parseColor("#4F8BFF"))
+            }
+        }
+        collapsedDot = cDot
+        bubble.addView(cDot)
+        bubble.addView(TextView(context).apply {
+            text = "QP"
+            setTextColor(Color.parseColor("#EEF2FF"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            typeface = Typeface.DEFAULT_BOLD
+        })
+        collapsedBubble = bubble
+        container.addView(bubble)
+
+        // ---- Main compact horizontal control bar ----
         val bar = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             minimumHeight = dp(48)
-            setPadding(dp(6), 0, dp(4), 0)
+            setPadding(dp(4), 0, dp(2), 0)
+            visibility = if (isCollapsed) View.GONE else View.VISIBLE
             background = GradientDrawable().apply {
                 shape = GradientDrawable.RECTANGLE
                 cornerRadius = dp(24).toFloat()
-                setColor(Color.parseColor("#E60F172A"))
-                setStroke(dp(1), Color.parseColor("#4D4F8BFF"))
+                setColor(Color.parseColor("#E80F172A"))
+                setStroke(dp(1), Color.parseColor("#554F8BFF"))
             }
             elevation = dp(4).toFloat()
         }
         barContainer = bar
 
-        // Dedicated Left Drag Handle Cluster (App Icon + Status Dot + Bounded Status Label)
+        // Compact Left Drag Handle Cluster (App Icon + Status Dot + compact label)
         val handleCluster = LinearLayout(context).apply {
             tag = "overlay_drag_handle"
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(2), dp(6), dp(2), dp(6))
+            setPadding(dp(3), dp(4), dp(2), dp(4))
             contentDescription = "Drag QuizPilot overlay"
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
                 dp(48)
             )
         }
-
         val iconView = ImageView(context).apply {
             setImageResource(R.drawable.img_mathpilot_icon_1797164440217)
             contentDescription = context.getString(R.string.app_name)
             scaleType = ImageView.ScaleType.CENTER_CROP
-            layoutParams = LinearLayout.LayoutParams(dp(20), dp(20)).apply {
-                marginEnd = dp(4)
+            layoutParams = LinearLayout.LayoutParams(dp(18), dp(18)).apply {
+                marginEnd = dp(3)
             }
         }
         handleCluster.addView(iconView)
 
         val dot = View(context).apply {
-            layoutParams = LinearLayout.LayoutParams(dp(7), dp(7)).apply {
-                marginEnd = dp(4)
+            layoutParams = LinearLayout.LayoutParams(dp(6), dp(6)).apply {
+                marginEnd = dp(3)
             }
             background = GradientDrawable().apply {
                 shape = GradientDrawable.OVAL
@@ -246,10 +332,9 @@ internal class FloatingOverlayController(
         val statusTxt = TextView(context).apply {
             text = context.getString(R.string.status_ready)
             setTextColor(Color.parseColor("#EEF2FF"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
             maxLines = 1
-            minWidth = dp(44)
-            maxWidth = dp(58)
+            maxWidth = dp(46)
             ellipsize = TextUtils.TruncateAt.END
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
@@ -263,27 +348,26 @@ internal class FloatingOverlayController(
         dragHandleArea = handleCluster
         bar.addView(handleCluster)
 
-        // Synchronized Online / Offline Toggle Chip inside Overlay (direct 46dp touch height in bar)
+        // Compact Online / Offline Toggle Chip
         val modeBtn = createDiagnosticTextView(
             controlId = CTRL_MODE_TOGGLE,
-            cornerRadiusPx = dp(14).toFloat(),
+            cornerRadiusPx = dp(12).toFloat(),
             fillColor = Color.parseColor("#34D399")
         ).apply {
             tag = CTRL_MODE_TOGGLE
             text = "Online"
             contentDescription = context.getString(R.string.overlay_mode_toggle_desc)
             setTextColor(Color.parseColor("#0F172A"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
+            typeface = Typeface.DEFAULT_BOLD
             gravity = Gravity.CENTER
-            minimumWidth = dp(48)
-            minimumHeight = dp(46)
-            setPadding(dp(6), dp(8), dp(6), dp(8))
+            minimumWidth = dp(42)
+            minimumHeight = dp(48)
+            setPadding(dp(5), dp(6), dp(5), dp(6))
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
-                dp(46)
-            ).apply {
-                marginEnd = dp(2)
-            }
+                dp(48)
+            ).apply { marginEnd = dp(2) }
             isClickable = true
             isFocusable = true
             setOnClickListener { v ->
@@ -295,15 +379,46 @@ internal class FloatingOverlayController(
         modeToggleButton = modeBtn
         bar.addView(modeBtn)
 
-        // Scan Now button (full 48dp bar touch height directly on the button, zero TouchDelegate drift)
+        // Compact Select Area button (Green=Permanent, Red=Temporary; double-press clears!)
+        val areaBtn = createDiagnosticTextView(
+            controlId = CTRL_SELECT_AREA,
+            cornerRadiusPx = dp(12).toFloat(),
+            fillColor = Color.parseColor("#334155")
+        ).apply {
+            tag = CTRL_SELECT_AREA
+            text = "Area"
+            contentDescription = "Select OCR area. Double-press to clear active rectangle."
+            setTextColor(Color.parseColor("#EEF2FF"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+            minimumWidth = dp(42)
+            minimumHeight = dp(48)
+            setPadding(dp(5), dp(6), dp(5), dp(6))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                dp(48)
+            ).apply { marginEnd = dp(1) }
+            isClickable = true
+            isFocusable = true
+            setOnClickListener { v ->
+                executeControlClick(CTRL_SELECT_AREA, v) {
+                    onSelectAreaPressed()
+                }
+            }
+        }
+        selectAreaButtonView = areaBtn
+        bar.addView(areaBtn)
+
+        // Scan Now
         val scanButton = createIconButton(
             controlId = CTRL_SCAN_NOW,
             resId = android.R.drawable.ic_menu_search,
             contentDesc = context.getString(R.string.scanner_scan_now),
             tintColor = Color.parseColor("#4F8BFF"),
-            widthPx = dp(40),
+            widthPx = dp(36),
             heightPx = dp(48),
-            padVerticalPx = dp(11)
+            padVerticalPx = dp(12)
         ) { view ->
             executeControlClick(CTRL_SCAN_NOW, view) {
                 onScanNow()
@@ -312,15 +427,15 @@ internal class FloatingOverlayController(
         scanButtonView = scanButton
         bar.addView(scanButton)
 
-        // Pause / Resume button
+        // Pause / Resume
         val pauseButton = createIconButton(
             controlId = CTRL_PAUSE_RESUME,
             resId = android.R.drawable.ic_media_pause,
             contentDesc = context.getString(R.string.scanner_pause),
             tintColor = Color.parseColor("#EEF2FF"),
-            widthPx = dp(40),
+            widthPx = dp(34),
             heightPx = dp(48),
-            padVerticalPx = dp(11)
+            padVerticalPx = dp(12)
         ) { view ->
             executeControlClick(CTRL_PAUSE_RESUME, view) {
                 onTogglePause()
@@ -329,15 +444,32 @@ internal class FloatingOverlayController(
         pauseButtonView = pauseButton
         bar.addView(pauseButton)
 
-        // Open QuizPilot button
+        // Collapse button
+        val collapseBtn = createIconButton(
+            controlId = CTRL_COLLAPSE,
+            resId = android.R.drawable.arrow_up_float,
+            contentDesc = "Collapse overlay",
+            tintColor = Color.parseColor("#CBD5E1"),
+            widthPx = dp(30),
+            heightPx = dp(48),
+            padVerticalPx = dp(14)
+        ) { view ->
+            executeControlClick(CTRL_COLLAPSE, view) {
+                setCollapsed(true)
+            }
+        }.apply { tag = CTRL_COLLAPSE }
+        collapseButtonView = collapseBtn
+        bar.addView(collapseBtn)
+
+        // Open QuizPilot
         val openButton = createIconButton(
             controlId = CTRL_OPEN_APP,
             resId = android.R.drawable.ic_menu_view,
             contentDesc = "Open QuizPilot",
             tintColor = Color.parseColor("#8B7BFF"),
-            widthPx = dp(40),
+            widthPx = dp(34),
             heightPx = dp(48),
-            padVerticalPx = dp(11)
+            padVerticalPx = dp(12)
         ) { view ->
             executeControlClick(CTRL_OPEN_APP, view) {
                 openMainApp(openResult = false)
@@ -346,15 +478,15 @@ internal class FloatingOverlayController(
         openButtonView = openButton
         bar.addView(openButton)
 
-        // Close Overlay button
+        // Close Overlay
         val closeButton = createIconButton(
             controlId = CTRL_CLOSE,
             resId = android.R.drawable.ic_menu_close_clear_cancel,
             contentDesc = "Close overlay",
             tintColor = Color.parseColor("#94A3B8"),
-            widthPx = dp(40),
+            widthPx = dp(34),
             heightPx = dp(48),
-            padVerticalPx = dp(11)
+            padVerticalPx = dp(12)
         ) { view ->
             executeControlClick(CTRL_CLOSE, view) {
                 onCloseOverlay()
@@ -365,120 +497,293 @@ internal class FloatingOverlayController(
 
         container.addView(bar)
 
-        // Compact Answer Pill (every child has >= 48dp touch height and diagnostic click handling)
+        // ---- Matched-Width Scrollable Answer Popup ----
         val pill = LinearLayout(context).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
+            orientation = LinearLayout.VERTICAL
             visibility = View.GONE
-            minimumHeight = dp(52)
-            setPadding(dp(10), dp(2), dp(6), dp(2))
+            setPadding(dp(10), dp(6), dp(8), dp(6))
             layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
             ).apply {
-                topMargin = dp(6)
+                topMargin = dp(5)
             }
             background = GradientDrawable().apply {
                 shape = GradientDrawable.RECTANGLE
-                cornerRadius = dp(18).toFloat()
-                setColor(Color.parseColor("#F0141B2D"))
+                cornerRadius = dp(16).toFloat()
+                setColor(Color.parseColor("#F5141B2D"))
                 setStroke(dp(1), Color.parseColor("#6634D399"))
             }
         }
 
+        // Always-visible header/answer block (badge, expression, full wrapped answer) — never scrolled off or clipped!
         val textCol = createDiagnosticLinearLayout(CTRL_PILL_OPEN).apply {
             tag = CTRL_PILL_OPEN
             orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER_VERTICAL
             isClickable = true
             isFocusable = true
             minimumHeight = dp(48)
-            setPadding(dp(4), dp(4), dp(6), dp(4))
-            background = createPillRippleDrawable(dp(12).toFloat(), Color.TRANSPARENT)
+            setPadding(dp(2), dp(2), dp(2), dp(4))
+            background = createPillRippleDrawable(dp(10).toFloat(), Color.TRANSPARENT)
             layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply {
-                marginEnd = dp(4)
-            }
+            )
             setOnClickListener { v ->
                 executeControlClick(CTRL_PILL_OPEN, v) {
                     openMainApp(openResult = true)
                 }
             }
         }
+
+        val badgeTxt = TextView(context).apply {
+            setTextColor(Color.parseColor("#CBD5E1"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f)
+            typeface = Typeface.DEFAULT_BOLD
+            maxLines = 2
+            visibility = View.GONE
+        }
+        pillBadgeText = badgeTxt
+        textCol.addView(badgeTxt)
+
         val exprTxt = TextView(context).apply {
             setTextColor(Color.parseColor("#94A3B8"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-            maxLines = 1
-            maxWidth = dp(215)
-            ellipsize = TextUtils.TruncateAt.END
+            maxLines = Int.MAX_VALUE
+            maxWidth = maxPopupWidth
         }
+        pillExprText = exprTxt
+        textCol.addView(exprTxt)
+
         val ansTxt = TextView(context).apply {
             setTextColor(Color.parseColor("#34D399"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
-            maxLines = 1
-            maxWidth = dp(215)
-            ellipsize = TextUtils.TruncateAt.END
+            typeface = Typeface.DEFAULT_BOLD
+            maxLines = Int.MAX_VALUE
+            maxWidth = maxPopupWidth
         }
-        pillExprText = exprTxt
         pillAnswerText = ansTxt
-        textCol.addView(exprTxt)
         textCol.addView(ansTxt)
+
         pillOpenButton = textCol
         pill.addView(textCol)
 
-        val copyBtn = createDiagnosticTextView(
-            controlId = CTRL_PILL_COPY,
-            cornerRadiusPx = dp(12).toFloat(),
-            fillColor = Color.TRANSPARENT
-        ).apply {
-            tag = CTRL_PILL_COPY
-            text = context.getString(R.string.result_copy)
-            setTextColor(Color.parseColor("#4F8BFF"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-            gravity = Gravity.CENTER
-            minimumWidth = dp(48)
-            minimumHeight = dp(48)
-            setPadding(dp(8), dp(8), dp(8), dp(8))
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-                dp(48)
-            )
-            isClickable = true
-            isFocusable = true
-            setOnClickListener { v ->
-                executeControlClick(CTRL_PILL_COPY, v) {
-                    copyCurrentAnswer()
+        // Scrollable explanation/warning container capped cleanly for small screens
+        val scroll = object : ScrollView(context) {
+            override fun onInterceptTouchEvent(ev: MotionEvent): Boolean {
+                if (!canScrollVertically(1) && !canScrollVertically(-1)) {
+                    return false
                 }
+                return super.onInterceptTouchEvent(ev)
             }
+        }.apply {
+            isVerticalScrollBarEnabled = true
+            isFillViewport = false
+            isNestedScrollingEnabled = false
+            overScrollMode = View.OVER_SCROLL_NEVER
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        }
+        val detailCol = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        }
+
+        val warnTxt = TextView(context).apply {
+            setTextColor(Color.parseColor("#FBBF24"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+            maxLines = Int.MAX_VALUE
+            visibility = View.GONE
+            setPadding(0, dp(2), 0, 0)
+        }
+        pillWarningText = warnTxt
+        detailCol.addView(warnTxt)
+
+        val expTxt = TextView(context).apply {
+            setTextColor(Color.parseColor("#CBD5E1"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            maxLines = Int.MAX_VALUE
+            visibility = View.GONE
+            setPadding(0, dp(2), 0, dp(2))
+        }
+        pillExplanationText = expTxt
+        detailCol.addView(expTxt)
+
+        scroll.addView(detailCol)
+        pillScrollView = scroll
+        pill.addView(scroll)
+
+        // Compact action row under wrapped answer
+        val actionRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(2) }
+        }
+
+        val copyBtn = makePopupActionChip(CTRL_PILL_COPY, context.getString(R.string.result_copy), "#4F8BFF") {
+            copyCurrentAnswer()
         }
         pillCopyButton = copyBtn
-        pill.addView(copyBtn)
+        actionRow.addView(copyBtn)
+
+        val copyExpBtn = makePopupActionChip(CTRL_PILL_COPY_EXP, "Exp", "#60A5FA") {
+            copyCurrentExplanation()
+        }.apply { visibility = View.GONE }
+        pillCopyExpButton = copyExpBtn
+        actionRow.addView(copyExpBtn)
+
+        val editQBtn = makePopupActionChip(CTRL_PILL_EDIT_Q, "Edit Q", "#A78BFA") {
+            openMainApp(openResult = true, editQuery = currentQuestionForEdit)
+        }
+        pillEditQButton = editQBtn
+        actionRow.addView(editQBtn)
+
+        val retryBtn = makePopupActionChip(CTRL_PILL_RETRY, "Retry", "#FBBF24") {
+            onRetryFailed()
+        }.apply { visibility = View.GONE }
+        pillRetryButton = retryBtn
+        actionRow.addView(retryBtn)
+
+        val areaEditBtn = makePopupActionChip(CTRL_PILL_EDIT_AREA, "Area", "#94A3B8") {
+            onEditAreaPressed()
+        }
+        pillAreaButton = areaEditBtn
+        actionRow.addView(areaEditBtn)
+
+        actionRow.addView(View(context).apply {
+            layoutParams = LinearLayout.LayoutParams(0, 1, 1f)
+        })
 
         val dismissPill = createIconButton(
             controlId = CTRL_PILL_DISMISS,
             resId = android.R.drawable.ic_menu_close_clear_cancel,
             contentDesc = "Dismiss result",
             tintColor = Color.parseColor("#94A3B8"),
-            widthPx = dp(42),
+            widthPx = dp(38),
             heightPx = dp(48),
-            padVerticalPx = dp(11)
+            padVerticalPx = dp(12)
         ) { view ->
             executeControlClick(CTRL_PILL_DISMISS, view) {
                 pill.visibility = View.GONE
             }
         }.apply { tag = CTRL_PILL_DISMISS }
         pillDismissButton = dismissPill
-        pill.addView(dismissPill)
+        actionRow.addView(dismissPill)
 
+        pill.addView(actionRow)
         pillContainer = pill
         container.addView(pill)
 
         rootContainer = container
         layoutParams = params
         applyStateNow(lastAppliedSnapshot)
+        syncPopupMaxHeight()
         return container to params
+    }
+
+    private fun makePopupActionChip(
+        controlId: String,
+        label: String,
+        textColorHex: String,
+        onClick: () -> Unit
+    ): TextView {
+        val density = context.resources.displayMetrics.density
+        fun dp(v: Int): Int = (v * density).toInt()
+        return createDiagnosticTextView(
+            controlId = controlId,
+            cornerRadiusPx = dp(10).toFloat(),
+            fillColor = Color.parseColor("#26FFFFFF")
+        ).apply {
+            tag = controlId
+            text = label
+            setTextColor(Color.parseColor(textColorHex))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+            minimumWidth = dp(44)
+            minimumHeight = dp(48)
+            setPadding(dp(7), dp(6), dp(7), dp(6))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                dp(48)
+            ).apply { marginEnd = dp(4) }
+            isClickable = true
+            isFocusable = true
+            setOnClickListener { v ->
+                executeControlClick(controlId, v, onClick)
+            }
+        }
+    }
+
+    private fun syncPopupMaxHeight() {
+        val scroll = pillScrollView ?: return
+        val density = context.resources.displayMetrics.density
+        val (_, screenH) = getScreenBounds()
+        val maxH = (screenH * 0.28f).roundToInt().coerceIn((110 * density).toInt(), (220 * density).toInt())
+        scroll.post {
+            val child = scroll.getChildAt(0)
+            if (child != null) {
+                child.measure(
+                    View.MeasureSpec.makeMeasureSpec(scroll.width.coerceAtLeast(1), View.MeasureSpec.AT_MOST),
+                    View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED)
+                )
+                val lp = scroll.layoutParams
+                val desired = if (child.measuredHeight > maxH) maxH else LinearLayout.LayoutParams.WRAP_CONTENT
+                if (lp.height != desired) {
+                    lp.height = desired
+                    scroll.layoutParams = lp
+                }
+            }
+        }
+    }
+
+    fun setCollapsed(collapsed: Boolean) {
+        isCollapsed = collapsed
+        SelectionZoneManager.saveOverlayCollapsed(collapsed)
+        barContainer?.visibility = if (collapsed) View.GONE else View.VISIBLE
+        collapsedBubble?.visibility = if (collapsed) View.VISIBLE else View.GONE
+        if (collapsed) {
+            pillContainer?.visibility = View.GONE
+        } else if (lastAppliedSnapshot.status == ScannerStatus.RESULT_FOUND && lastAppliedSnapshot.latestResult != null) {
+            pillContainer?.visibility = View.VISIBLE
+        }
+        clampPositionToScreen()
+    }
+
+    fun clampPositionToScreen() {
+        val root = rootContainer ?: return
+        val lp = layoutParams ?: return
+        val (maxW, maxH) = getScreenBounds()
+        val viewW = root.width.coerceAtLeast(1)
+        val viewH = root.height.coerceAtLeast(1)
+        val nx = lp.x.coerceIn(0, (maxW - viewW).coerceAtLeast(0))
+        val ny = lp.y.coerceIn(0, (maxH - viewH).coerceAtLeast(0))
+        if (nx != lp.x || ny != lp.y) {
+            lp.x = nx
+            lp.y = ny
+            runCatching { windowManager.updateViewLayout(root, lp) }
+            SelectionZoneManager.saveOverlayPosition(nx, ny)
+        }
+    }
+
+    /**
+     * Resets any lingering gesture flag (e.g. if Android cancelled a touch outside our container).
+     */
+    fun resetTouchState() {
+        isTouchInteractionActive = false
+        val deferred = pendingSnapshot
+        if (deferred != null && pendingSnapshotRevision == stateRevision) {
+            pendingSnapshot = null
+            applyStateNow(deferred)
+        }
     }
 
     private fun executeControlClick(controlId: String, view: View, action: () -> Unit) {
@@ -517,15 +822,6 @@ internal class FloatingOverlayController(
         }
     }
 
-    /**
-     * Pointer-ID aware draggable container:
-     * - Assigns a monotonic [touchSequenceId] per ACTION_DOWN gesture so duplicate clicks for the same
-     *   gesture are blocked while sequential valid taps always succeed.
-     * - Starts drag at `touchSlop` on the left drag handle or non-button space.
-     * - Uses `touchSlop * 2.5f` Euclidean distance on any clickable child (discovered recursively, including
-     *   pill text column) so normal finger tremors during taps NEVER cancel clicks into drags.
-     * - Prevents deferred background snapshots from overwriting state changes made during click execution.
-     */
     private inner class DraggableOverlayContainer(
         ctx: Context,
         private val params: WindowManager.LayoutParams
@@ -539,6 +835,18 @@ internal class FloatingOverlayController(
         private var startedOnClickableChild = false
         private var startedControlId: String = "overlay_drag_handle"
         private var isDragging = false
+
+        override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+            val handled = super.dispatchTouchEvent(ev)
+            // Guarantee gesture lock always clears when the terminal event finishes dispatch,
+            // even if a child consumed ACTION_DOWN/ACTION_UP/ACTION_CANCEL directly.
+            if (ev.actionMasked == MotionEvent.ACTION_UP || ev.actionMasked == MotionEvent.ACTION_CANCEL) {
+                if (isTouchInteractionActive) {
+                    finishInteraction(flushDeferredImmediately = false)
+                }
+            }
+            return handled
+        }
 
         override fun onInterceptTouchEvent(ev: MotionEvent): Boolean {
             when (ev.actionMasked) {
@@ -585,8 +893,6 @@ internal class FloatingOverlayController(
                 }
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                     if (!isDragging) {
-                        // Child dispatch runs right after onInterceptTouchEvent(ACTION_UP);
-                        // release touch lock without overwriting click-driven state updates.
                         finishInteraction(flushDeferredImmediately = false)
                     } else {
                         finishInteraction(flushDeferredImmediately = true)
@@ -635,6 +941,9 @@ internal class FloatingOverlayController(
                 }
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                     val wasDragging = isDragging
+                    if (wasDragging) {
+                        SelectionZoneManager.saveOverlayPosition(params.x, params.y)
+                    }
                     OverlayTouchDiagnostics.record(
                         "overlay_drag_handle",
                         if (event.actionMasked == MotionEvent.ACTION_UP) "ACTION_UP" else "ACTION_CANCEL",
@@ -645,6 +954,20 @@ internal class FloatingOverlayController(
                 }
             }
             return super.onTouchEvent(event)
+        }
+
+        override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
+            super.onWindowFocusChanged(hasWindowFocus)
+            if (!hasWindowFocus && isTouchInteractionActive) {
+                finishInteraction(flushDeferredImmediately = true)
+            }
+        }
+
+        override fun onVisibilityChanged(changedView: View, visibility: Int) {
+            super.onVisibilityChanged(changedView, visibility)
+            if (visibility != View.VISIBLE && isTouchInteractionActive) {
+                finishInteraction(flushDeferredImmediately = false)
+            }
         }
 
         override fun onDetachedFromWindow() {
@@ -713,8 +1036,9 @@ internal class FloatingOverlayController(
         if (target.visibility != View.VISIBLE || target.width <= 0 || target.height <= 0) return null
         val loc = IntArray(2)
         target.getLocationOnScreen(loc)
-        // Fallback to authoritative WindowManager.LayoutParams coordinates when getLocationOnScreen isn't settled yet
-        if (loc[0] == 0 && loc[1] == 0 && params != null && (params.x != 0 || params.y != 0)) {
+        // Prefer authoritative WindowManager.LayoutParams when view isn't laid out on screen yet
+        // (including legitimate (0,0) dock positions!).
+        if ((!target.isAttachedToWindow || (loc[0] == 0 && loc[1] == 0)) && params != null) {
             val offsetRect = Rect()
             target.getDrawingRect(offsetRect)
             if (root is ViewGroup) {
@@ -727,21 +1051,27 @@ internal class FloatingOverlayController(
         return Rect(loc[0], loc[1], loc[0] + target.width, loc[1] + target.height)
     }
 
-    /**
-     * Returns separate on-screen bounding rectangles for each currently visible overlay section
-     * (control bar and answer pill), avoiding a giant union box over empty transparent space.
-     */
     fun getOverlayVisibleRectsOnScreen(): List<Rect> {
         val root = rootContainer ?: return emptyList()
         if (root.visibility != View.VISIBLE) return emptyList()
         val lp = layoutParams
         val rects = ArrayList<Rect>(2)
-        barContainer?.let { bar ->
-            computeViewScreenRect(bar, root, lp)?.let { rects.add(it) }
-        }
-        pillContainer?.let { pill ->
-            if (pill.visibility == View.VISIBLE) {
-                computeViewScreenRect(pill, root, lp)?.let { rects.add(it) }
+        if (isCollapsed) {
+            collapsedBubble?.let { b ->
+                if (b.visibility == View.VISIBLE) {
+                    computeViewScreenRect(b, root, lp)?.let { rects.add(it) }
+                }
+            }
+        } else {
+            barContainer?.let { bar ->
+                if (bar.visibility == View.VISIBLE) {
+                    computeViewScreenRect(bar, root, lp)?.let { rects.add(it) }
+                }
+            }
+            pillContainer?.let { pill ->
+                if (pill.visibility == View.VISIBLE) {
+                    computeViewScreenRect(pill, root, lp)?.let { rects.add(it) }
+                }
             }
         }
         if (rects.isEmpty()) {
@@ -813,7 +1143,7 @@ internal class FloatingOverlayController(
             ScannerStatus.RECOGNISING -> context.getString(R.string.status_recognising)
             ScannerStatus.SOLVING -> context.getString(R.string.status_solving)
             ScannerStatus.RESULT_FOUND -> if (snapshot.ambiguousCandidates.size >= 2) "Select Q" else context.getString(R.string.status_result_found)
-            ScannerStatus.NO_QUESTION_DETECTED -> "No Q"
+            ScannerStatus.NO_QUESTION_DETECTED -> if (snapshot.statusDetail == SelectionZoneManager.ANSWER_NOT_HERE_MESSAGE) "None" else "No Q"
             ScannerStatus.RECOGNITION_FAILED -> snapshot.lastFailure?.errorType?.let {
                 when (it) {
                     com.example.knowledge.QuizErrorType.OFFLINE_SUBJECT_REQUIRES_ONLINE -> "Online req"
@@ -834,7 +1164,15 @@ internal class FloatingOverlayController(
             ScannerStatus.RECOGNITION_FAILED -> "#F87171"
             else -> "#94A3B8"
         }
-        (statusDot?.background as? GradientDrawable)?.setColor(Color.parseColor(dotColor))
+        val dotColorInt = Color.parseColor(dotColor)
+        (statusDot?.background as? GradientDrawable)?.setColor(dotColorInt)
+        (collapsedDot?.background as? GradientDrawable)?.setColor(
+            when (snapshot.activeSelectionMode) {
+                SelectionMode.PERMANENT -> SelectionOverlayView.COLOR_PERMANENT_GREEN
+                SelectionMode.TEMPORARY -> SelectionOverlayView.COLOR_TEMPORARY_RED
+                SelectionMode.NONE -> dotColorInt
+            }
+        )
 
         // Synchronized Online / Offline toggle button appearance
         modeToggleButton?.let { btn ->
@@ -847,7 +1185,21 @@ internal class FloatingOverlayController(
                 btn.text = modeText
             }
             btn.setTextColor(Color.parseColor(txtHex))
-            updateModeChipColor(btn.background, Color.parseColor(bgHex))
+            updateChipColor(btn.background, Color.parseColor(bgHex))
+        }
+
+        // Select Area active mode indicator (Green = Permanent, Red = Temporary, Slate = Off)
+        selectAreaButtonView?.let { btn ->
+            val (areaText, bgColor, txtColor) = when (snapshot.activeSelectionMode) {
+                SelectionMode.PERMANENT -> Triple("P-Area", SelectionOverlayView.COLOR_PERMANENT_GREEN, Color.parseColor("#0F172A"))
+                SelectionMode.TEMPORARY -> Triple("T-Area", SelectionOverlayView.COLOR_TEMPORARY_RED, Color.WHITE)
+                SelectionMode.NONE -> Triple("Area", Color.parseColor("#334155"), Color.parseColor("#EEF2FF"))
+            }
+            if (btn.text?.toString() != areaText) {
+                btn.text = areaText
+            }
+            btn.setTextColor(txtColor)
+            updateChipColor(btn.background, bgColor)
         }
 
         pauseButtonView?.setImageResource(
@@ -858,23 +1210,60 @@ internal class FloatingOverlayController(
             if (snapshot.isPaused) R.string.scanner_resume else R.string.scanner_pause
         )
 
+        if (isCollapsed) return
+
         val result = snapshot.latestResult
         when {
-            snapshot.status == ScannerStatus.RESULT_FOUND && result != null -> showAnswerPill(result)
+            snapshot.status == ScannerStatus.RESULT_FOUND && result != null -> showAnswerPill(result, snapshot)
+            snapshot.status == ScannerStatus.NO_QUESTION_DETECTED &&
+                snapshot.statusDetail == SelectionZoneManager.ANSWER_NOT_HERE_MESSAGE -> {
+                currentAnswerForCopy = null
+                currentExplanationForCopy = null
+                currentQuestionForEdit = null
+                pillBadgeText?.text = when (snapshot.activeSelectionMode) {
+                    SelectionMode.PERMANENT -> "PERMANENT AREA (GREEN)"
+                    SelectionMode.TEMPORARY -> "TEMPORARY AREA (RED)"
+                    SelectionMode.NONE -> "SELECTION AREA"
+                }
+                pillBadgeText?.visibility = View.VISIBLE
+                pillExprText?.text = "No quiz question or answer found inside selected rectangle."
+                pillAnswerText?.text = SelectionZoneManager.ANSWER_NOT_HERE_MESSAGE
+                pillAnswerText?.setTextColor(Color.parseColor("#F87171"))
+                pillExplanationText?.visibility = View.GONE
+                pillWarningText?.visibility = View.GONE
+                pillCopyButton?.visibility = View.GONE
+                pillCopyExpButton?.visibility = View.GONE
+                pillRetryButton?.visibility = View.VISIBLE
+                pillContainer?.visibility = View.VISIBLE
+                syncPopupMaxHeight()
+            }
             snapshot.status == ScannerStatus.RECOGNITION_FAILED && snapshot.lastFailure != null -> {
                 currentAnswerForCopy = null
+                currentExplanationForCopy = null
+                currentQuestionForEdit = snapshot.lastFailure.rawInput
+                pillBadgeText?.visibility = View.GONE
                 pillExprText?.text = snapshot.lastFailure.errorType?.title ?: "Solve issue"
                 pillAnswerText?.text = snapshot.lastFailure.reason
+                pillAnswerText?.setTextColor(Color.parseColor("#F87171"))
+                pillExplanationText?.visibility = View.GONE
+                pillWarningText?.text = snapshot.lastOcrWarning
+                pillWarningText?.visibility = if (!snapshot.lastOcrWarning.isNullOrBlank()) View.VISIBLE else View.GONE
+                pillCopyButton?.visibility = View.GONE
+                pillCopyExpButton?.visibility = View.GONE
+                pillRetryButton?.visibility = View.VISIBLE
                 pillContainer?.visibility = View.VISIBLE
+                syncPopupMaxHeight()
             }
             snapshot.status == ScannerStatus.SCANNING && result == null -> {
                 currentAnswerForCopy = null
+                currentExplanationForCopy = null
+                currentQuestionForEdit = null
                 pillContainer?.visibility = View.GONE
             }
         }
     }
 
-    private fun updateModeChipColor(drawable: android.graphics.drawable.Drawable?, color: Int) {
+    private fun updateChipColor(drawable: android.graphics.drawable.Drawable?, color: Int) {
         when (drawable) {
             is GradientDrawable -> drawable.setColor(color)
             is RippleDrawable -> {
@@ -885,15 +1274,55 @@ internal class FloatingOverlayController(
         }
     }
 
-    private fun showAnswerPill(result: MathSolveResult.Success) {
+    private fun showAnswerPill(result: MathSolveResult.Success, snapshot: ScannerUiSnapshot) {
         currentAnswerForCopy = result.answer
+        val expBody = buildString {
+            if (!result.explanation.isNullOrBlank()) append(result.explanation)
+            if (result.steps.isNotEmpty()) {
+                if (isNotEmpty()) append("\n")
+                append(result.steps.joinToString("\n"))
+            }
+        }.trim()
+        currentExplanationForCopy = expBody.ifBlank { null }
+        currentQuestionForEdit = result.rawInput.ifBlank { result.interpretedExpression }
+
+        val badgeParts = mutableListOf<String>()
+        if (snapshot.activeSelectionMode != SelectionMode.NONE) {
+            badgeParts += if (snapshot.activeSelectionMode == SelectionMode.PERMANENT) "PERM GREEN" else "TEMP RED"
+        }
+        snapshot.lastOcrConfidence?.let { conf ->
+            badgeParts += "OCR ${(conf * 100f).roundToInt()}%"
+        }
+        if (result.fromCache) badgeParts += "CACHED"
+        pillBadgeText?.text = badgeParts.joinToString(" • ")
+        pillBadgeText?.visibility = if (badgeParts.isNotEmpty()) View.VISIBLE else View.GONE
+
         val subjTag = if (result.subject != SubjectCategory.MATHEMATICS && result.subject != SubjectCategory.AUTO) {
             "[${result.subject.displayName}] "
         } else ""
-        val cacheTag = if (result.fromCache) " • Cached" else ""
-        pillExprText?.text = "$subjTag${result.interpretedExpression}$cacheTag"
+        pillExprText?.text = "$subjTag${result.interpretedExpression}"
         pillAnswerText?.text = "= ${result.answer}"
+        pillAnswerText?.setTextColor(Color.parseColor("#34D399"))
+
+        if (!snapshot.lastOcrWarning.isNullOrBlank()) {
+            pillWarningText?.text = snapshot.lastOcrWarning
+            pillWarningText?.visibility = View.VISIBLE
+        } else {
+            pillWarningText?.visibility = View.GONE
+        }
+
+        if (expBody.isNotBlank()) {
+            pillExplanationText?.text = expBody
+            pillExplanationText?.visibility = View.VISIBLE
+            pillCopyExpButton?.visibility = View.VISIBLE
+        } else {
+            pillExplanationText?.visibility = View.GONE
+            pillCopyExpButton?.visibility = View.GONE
+        }
+        pillCopyButton?.visibility = View.VISIBLE
+        pillRetryButton?.visibility = if (snapshot.needsQuestionConfirmation) View.VISIBLE else View.GONE
         pillContainer?.visibility = View.VISIBLE
+        syncPopupMaxHeight()
     }
 
     private fun copyCurrentAnswer() {
@@ -906,12 +1335,22 @@ internal class FloatingOverlayController(
         Toast.makeText(context, context.getString(R.string.result_copied), Toast.LENGTH_SHORT).show()
     }
 
-    private fun openMainApp(openResult: Boolean = false) {
+    private fun copyCurrentExplanation() {
+        val text = currentExplanationForCopy?.takeIf { it.isNotBlank() } ?: return
+        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        cm.setPrimaryClip(ClipData.newPlainText("QuizPilot Explanation", text))
+        Toast.makeText(context, "Explanation copied", Toast.LENGTH_SHORT).show()
+    }
+
+    private fun openMainApp(openResult: Boolean = false, editQuery: String? = null) {
         val intent = Intent(context, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or
                 Intent.FLAG_ACTIVITY_SINGLE_TOP or
                 Intent.FLAG_ACTIVITY_REORDER_TO_FRONT
             putExtra(EXTRA_OPEN_RESULT, openResult)
+            if (!editQuery.isNullOrBlank()) {
+                putExtra(EXTRA_EDIT_QUERY, editQuery)
+            }
         }
         runCatching {
             context.startActivity(intent)
@@ -929,23 +1368,36 @@ internal class FloatingOverlayController(
         val view = rootContainer ?: return
         runCatching { windowManager.removeView(view) }
         isTouchInteractionActive = false
+        lastClickedTouchSeqByControl.clear()
         pendingSnapshot = null
         rootContainer = null
         layoutParams = null
         dragHandleArea = null
         barContainer = null
+        collapsedBubble = null
+        collapsedDot = null
         statusDot = null
         statusLabel = null
         modeToggleButton = null
+        selectAreaButtonView = null
         scanButtonView = null
         pauseButtonView = null
+        collapseButtonView = null
         openButtonView = null
         closeButtonView = null
         pillContainer = null
+        pillScrollView = null
+        pillBadgeText = null
         pillExprText = null
         pillAnswerText = null
+        pillExplanationText = null
+        pillWarningText = null
         pillOpenButton = null
         pillCopyButton = null
+        pillCopyExpButton = null
+        pillEditQButton = null
+        pillRetryButton = null
+        pillAreaButton = null
         pillDismissButton = null
     }
 
@@ -1042,13 +1494,20 @@ internal class FloatingOverlayController(
 
     companion object {
         const val EXTRA_OPEN_RESULT = "extra_open_result"
+        const val EXTRA_EDIT_QUERY = "extra_edit_query"
         const val CTRL_MODE_TOGGLE = "overlay_mode_toggle"
+        const val CTRL_SELECT_AREA = "overlay_select_area"
         const val CTRL_SCAN_NOW = "overlay_scan_now"
         const val CTRL_PAUSE_RESUME = "overlay_pause_resume"
+        const val CTRL_COLLAPSE = "overlay_collapse"
         const val CTRL_OPEN_APP = "overlay_open_app"
         const val CTRL_CLOSE = "overlay_close"
         const val CTRL_PILL_OPEN = "overlay_pill_open"
         const val CTRL_PILL_COPY = "overlay_pill_copy"
+        const val CTRL_PILL_COPY_EXP = "overlay_pill_copy_exp"
+        const val CTRL_PILL_EDIT_Q = "overlay_pill_edit_q"
+        const val CTRL_PILL_RETRY = "overlay_pill_retry"
+        const val CTRL_PILL_EDIT_AREA = "overlay_pill_edit_area"
         const val CTRL_PILL_DISMISS = "overlay_pill_dismiss"
     }
 }

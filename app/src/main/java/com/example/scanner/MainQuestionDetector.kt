@@ -46,7 +46,8 @@ object MainQuestionDetector {
         lines: List<Pair<String, Rect?>>,
         frameWidth: Int,
         frameHeight: Int,
-        lineConfidences: Map<String, Float>? = null
+        lineConfidences: Map<String, Float>? = null,
+        respectSelectionBounds: Boolean = false
     ): MainQuestionSelection {
         val cleanLines = lines.mapNotNull { (raw, box) ->
             val trimmed = OcrTextCleaner.cleanPreservingMeaning(raw)
@@ -54,7 +55,7 @@ object MainQuestionDetector {
             if (UI_CHROME_NOISE.containsMatchIn(trimmed) && !trimmed.contains('?') && !trimmed.contains('=')) {
                 return@mapNotNull null
             }
-            if (box != null && frameHeight > 0) {
+            if (!respectSelectionBounds && box != null && frameHeight > 0) {
                 val cy = box.centerY().toFloat() / frameHeight.toFloat()
                 if (cy < 0.055f || cy > 0.91f) return@mapNotNull null
             }

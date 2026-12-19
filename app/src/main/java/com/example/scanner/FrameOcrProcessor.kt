@@ -25,29 +25,39 @@ internal data class OcrExtractionOutput(
     val answerTokens: List<OcrBoxedText>,
     val bitmapWidth: Int,
     val bitmapHeight: Int,
-    val skippedDuplicate: Boolean
+    val skippedDuplicate: Boolean,
+    val averageConfidence: Float = 0.72f,
+    val isLowConfidence: Boolean = false,
+    val needsUserConfirmation: Boolean = false,
+    val mathValidationWarning: String? = null,
+    val usedSecondPass: Boolean = false,
+    val wasCroppedToSelection: Boolean = false,
+    val selectionCropRect: Rect? = null
 )
 
 /**
  * Memory-conscious OCR helper optimized for 2 GB RAM devices:
- * - Uses a 16x24 luma fingerprint on the raw Image buffer so even small digit changes
- *   (e.g. 5x12 -> 5x13) trigger recognition while static screens skip ML Kit.
- * - Filters out MathPilot's own floating overlay bounds and the top status bar.
- * - Merges same-row horizontal OCR tiles (including small operators like ×, -, =) into expressions.
- * - Preserves ML Kit recognition confidences and reconstructs split negative answer tokens.
- * - Recycles Bitmaps immediately after OCR.
+ * - Strictly crops to active [SelectionZone] BEFORE running ML Kit so outside text is never read.
+ * - Uses a 16x24 luma fingerprint on the raw Image buffer (plus active selection identity) so static
+ *   screens skip ML Kit while digit or zone changes always trigger fresh recognition.
+ * - Upscales small regions and performs a single enhanced contrast/brightness retry on low confidence.
+ * - Filters out QuizPilot's own floating overlay bounds and validates math plausibility.
+ * - Recycles all intermediate Bitmaps immediately after OCR.
  */
 internal class FrameOcrProcessor {
 
     private var recognizer: TextRecognizer? = null
     private var lastFrameFingerprint: Long? = null
+    private var lastSelectionIdentity: String = "FULL"
 
     fun resetDeduplication() {
         lastFrameFingerprint = null
+        lastSelectionIdentity = "FULL"
     }
 
     fun release() {
         lastFrameFingerprint = null
+        lastSelectionIdentity = "FULL"
         try {
             recognizer?.close()
         } catch (_: Exception) {
@@ -66,7 +76,8 @@ internal class FrameOcrProcessor {
         image: Image,
         forceScan: Boolean,
         overlayRectInBitmap: Rect? = null,
-        overlayRectsInBitmap: List<Rect> = emptyList()
+        overlayRectsInBitmap: List<Rect> = emptyList(),
+        selectionZone: SelectionZone? = null
     ): OcrExtractionOutput {
         val plane = image.planes.firstOrNull()
             ?: return OcrExtractionOutput(emptyList(), emptyMap(), emptyList(), 0, 0, skippedDuplicate = false)
@@ -83,24 +94,97 @@ internal class FrameOcrProcessor {
             if (overlayRectInBitmap != null) add(overlayRectInBitmap)
             addAll(overlayRectsInBitmap)
         }
+        val activeZone = selectionZone?.takeIf { it.isValid() }
+        val selIdentity = activeZone?.identityKey() ?: "FULL"
 
         val fingerprint = computeFingerprint(buffer, width, height, pixelStride, rowStride)
-        if (!forceScan && lastFrameFingerprint != null && lastFrameFingerprint == fingerprint) {
-            return OcrExtractionOutput(emptyList(), emptyMap(), emptyList(), width, height, skippedDuplicate = true)
+        if (!forceScan && lastFrameFingerprint != null &&
+            lastFrameFingerprint == fingerprint &&
+            lastSelectionIdentity == selIdentity
+        ) {
+            return OcrExtractionOutput(
+                lines = emptyList(),
+                lineConfidences = emptyMap(),
+                answerTokens = emptyList(),
+                bitmapWidth = width,
+                bitmapHeight = height,
+                skippedDuplicate = true,
+                wasCroppedToSelection = activeZone != null
+            )
         }
         lastFrameFingerprint = fingerprint
+        lastSelectionIdentity = selIdentity
 
         val baseBitmap = copyImageToBoundedBitmap(buffer, width, height, pixelStride, rowStride)
-        val bitmap = maskOverlayRegionsOnBitmap(baseBitmap, excludedRects)
-        val bmpW = bitmap.width
-        val bmpH = bitmap.height
+        val maskedBitmap = maskOverlayRegionsOnBitmap(baseBitmap, excludedRects)
+        val bmpW = maskedBitmap.width
+        val bmpH = maskedBitmap.height
+        val cropResult = OcrImagePreprocessor.cropToSelection(maskedBitmap, activeZone)
         return try {
-            val inputImage = InputImage.fromBitmap(bitmap, 0)
-            val visionText = recognizeAwait(getOrCreateRecognizer(), inputImage)
-            extractStructuredOcr(visionText, bmpW, bmpH, excludedRects)
+            val rec = getOrCreateRecognizer()
+            val pass1Prep = OcrImagePreprocessor.preparePrimaryPass(cropResult)
+            val pass1Output = try {
+                val vision1 = recognizeAwait(rec, InputImage.fromBitmap(pass1Prep.bitmap, 0))
+                extractStructuredOcr(
+                    visionText = vision1,
+                    bitmapWidth = bmpW,
+                    bitmapHeight = bmpH,
+                    overlayRectsInBitmap = excludedRects,
+                    pass = pass1Prep,
+                    wasCroppedToSelection = cropResult.wasCropped,
+                    selectionCropRect = if (cropResult.wasCropped) cropResult.cropRectInSource else null,
+                    usedSecondPass = false
+                )
+            } finally {
+                pass1Prep.recycleIfOwned()
+            }
+
+            // Perform at most ONE contrast-enhanced retry pass when confidence is low or math looks suspicious.
+            val shouldRetry = pass1Output.isLowConfidence ||
+                pass1Output.needsUserConfirmation ||
+                (cropResult.wasCropped && pass1Output.lines.isEmpty())
+            if (!shouldRetry) {
+                pass1Output
+            } else {
+                val pass2Prep = OcrImagePreprocessor.prepareEnhancedRetryPass(cropResult)
+                val pass2Output = try {
+                    val vision2 = recognizeAwait(rec, InputImage.fromBitmap(pass2Prep.bitmap, 0))
+                    extractStructuredOcr(
+                        visionText = vision2,
+                        bitmapWidth = bmpW,
+                        bitmapHeight = bmpH,
+                        overlayRectsInBitmap = excludedRects,
+                        pass = pass2Prep,
+                        wasCroppedToSelection = cropResult.wasCropped,
+                        selectionCropRect = if (cropResult.wasCropped) cropResult.cropRectInSource else null,
+                        usedSecondPass = true
+                    )
+                } finally {
+                    pass2Prep.recycleIfOwned()
+                }
+
+                val report1 = MathOcrValidator.evaluate(
+                    pass1Output.lines.map { it.first },
+                    emptyList(),
+                    pass1Output.lineConfidences
+                )
+                val report2 = MathOcrValidator.evaluate(
+                    pass2Output.lines.map { it.first },
+                    emptyList(),
+                    pass2Output.lineConfidences
+                )
+                if (MathOcrValidator.scoreOcrPass(pass2Output.lines.map { it.first }, report2) >
+                    MathOcrValidator.scoreOcrPass(pass1Output.lines.map { it.first }, report1)
+                ) {
+                    pass2Output
+                } else {
+                    pass1Output.copy(usedSecondPass = true)
+                }
+            }
         } finally {
-            if (!bitmap.isRecycled) {
-                bitmap.recycle()
+            cropResult.recycleIfOwned()
+            if (!maskedBitmap.isRecycled) {
+                maskedBitmap.recycle()
             }
         }
     }
@@ -202,9 +286,13 @@ internal class FrameOcrProcessor {
         visionText: Text,
         bitmapWidth: Int,
         bitmapHeight: Int,
-        overlayRectsInBitmap: List<Rect>
+        overlayRectsInBitmap: List<Rect>,
+        pass: OcrImagePreprocessor.PreparedPass,
+        wasCroppedToSelection: Boolean,
+        selectionCropRect: Rect?,
+        usedSecondPass: Boolean
     ): OcrExtractionOutput {
-        val statusBarBottom = (bitmapHeight * 0.036f).toInt()
+        val statusBarBottom = if (wasCroppedToSelection) 0 else (bitmapHeight * 0.036f).toInt()
         val rawLines = ArrayList<Pair<String, Rect?>>(visionText.textBlocks.size * 2)
         val confidences = HashMap<String, Float>()
         val answerTokens = ArrayList<OcrBoxedText>(visionText.textBlocks.size * 4)
@@ -212,7 +300,7 @@ internal class FrameOcrProcessor {
         for (block in visionText.textBlocks) {
             for (line in block.lines) {
                 val text = line.text.trim()
-                val lineBox = line.boundingBox
+                val lineBox = line.boundingBox?.let { pass.toSourceRect(it) }
                 if (text.isEmpty()) continue
                 if (isOverlayChromeText(text)) continue
                 if (isExcludedBox(lineBox, statusBarBottom, overlayRectsInBitmap)) continue
@@ -233,7 +321,7 @@ internal class FrameOcrProcessor {
                 val lineElements = ArrayList<Pair<String, Rect>>()
                 for (element in line.elements) {
                     val elText = element.text.trim()
-                    val elBox = element.boundingBox
+                    val elBox = element.boundingBox?.let { pass.toSourceRect(it) }
                     if (elText.isNotEmpty() && !isExcludedBox(elBox, statusBarBottom, overlayRectsInBitmap)) {
                         answerTokens.add(
                             OcrBoxedText(
@@ -271,8 +359,8 @@ internal class FrameOcrProcessor {
             }
         }
 
-        val stackedFractions = extractStackedFractions(rawLines)
-        val mergedRows = mergeSameRowLines(rawLines + stackedFractions)
+        val stackedFractions = extractStackedFractions(rawLines, confidences)
+        val mergedRows = mergeSameRowLines(rawLines)
         for ((mergedText, _) in mergedRows) {
             if (!confidences.containsKey(mergedText)) {
                 val parts = rawLines.filter { mergedText.contains(it.first) }
@@ -280,7 +368,13 @@ internal class FrameOcrProcessor {
                 if (avgConf != null) confidences[mergedText] = avgConf
             }
         }
-        val combinedLines = (mergedRows + stackedFractions + rawLines).distinctBy { "${it.first}@${it.second?.toShortString()}" }
+        // Raw & horizontally merged rows rank BEFORE synthetic stacked fractions so real "7 + 7" is never shadowed.
+        val combinedLines = (mergedRows + rawLines + stackedFractions).distinctBy { "${it.first}@${it.second?.toShortString()}" }
+        val validation = MathOcrValidator.evaluate(
+            rawLines = rawLines.map { it.first },
+            mergedOrSyntheticLines = (mergedRows + stackedFractions).map { it.first },
+            lineConfidences = confidences
+        )
 
         return OcrExtractionOutput(
             lines = combinedLines,
@@ -288,7 +382,14 @@ internal class FrameOcrProcessor {
             answerTokens = answerTokens,
             bitmapWidth = bitmapWidth,
             bitmapHeight = bitmapHeight,
-            skippedDuplicate = false
+            skippedDuplicate = false,
+            averageConfidence = validation.averageConfidence,
+            isLowConfidence = validation.isLowConfidence,
+            needsUserConfirmation = validation.needsUserConfirmation,
+            mathValidationWarning = validation.warningMessage,
+            usedSecondPass = usedSecondPass,
+            wasCroppedToSelection = wasCroppedToSelection,
+            selectionCropRect = selectionCropRect
         )
     }
 
@@ -302,7 +403,7 @@ internal class FrameOcrProcessor {
         overlayRectsInBitmap: List<Rect>
     ): Boolean {
         if (box == null) return false
-        if (box.bottom <= statusBarBottom) return true
+        if (statusBarBottom > 0 && box.bottom <= statusBarBottom) return true
         for (overlayRect in overlayRectsInBitmap) {
             if (overlayRect.contains(box.centerX(), box.centerY())) return true
             val interLeft = max(overlayRect.left, box.left)
@@ -335,7 +436,7 @@ internal class FrameOcrProcessor {
         const val MAX_CAPTURE_EDGE_PX = 1600
 
         private val OVERLAY_UI_NOISE = Regex(
-            """^(?:Tap:\s*.+|QuizPilot(?:\s+Auto-Select)?|Offline\s*•\s*Math\s*Only|Online\s*•\s*(?:Connected|No\s*Internet)|Offline|Online|No\s*Net|Online\s*req|Select\s*Q|No\s*Q|Scan\s*Now|Solving\.{0,3}|Recognizing\.{0,3}|Scanning\.{0,3}|Paused|Ready|Copy)$""",
+            """^(?:Tap:\s*.+|QuizPilot(?:\s+Auto-Select)?|Offline\s*•\s*Math\s*Only|Online\s*•\s*(?:Connected|No\s*Internet)|Offline|Online|No\s*Net|Online\s*req|Select\s*Q|No\s*Q|Scan\s*Now|Solving\.{0,3}|Recognizing\.{0,3}|Scanning\.{0,3}|Paused|Ready|Copy|Answer\s+not\s+here|PERM|TEMP)$""",
             RegexOption.IGNORE_CASE
         )
         private val MCQ_OPTION_START = Regex("""^\(?[A-Da-d1-4]\s*[.):\]]\s+.+$""")
@@ -359,7 +460,7 @@ internal class FrameOcrProcessor {
                     row.any { (_, refBox) ->
                         val maxH = max(refBox.height(), item.second.height()).toFloat()
                         val verticalOverlap = min(refBox.bottom, item.second.bottom) > max(refBox.top, item.second.top)
-                        verticalOverlap || abs(refBox.centerY() - item.second.centerY()) <= maxH * 0.70f
+                        verticalOverlap || abs(refBox.centerY() - item.second.centerY()) <= maxH * 0.65f
                     }
                 }
                 if (targetRow != null) {
@@ -385,8 +486,8 @@ internal class FrameOcrProcessor {
                     val eitherIsOption = MCQ_OPTION_START.matches(prevTrim) || MCQ_OPTION_START.matches(nextTrim)
                     val bothBareNumbers = BARE_NUMBER_ONLY.matches(prevTrim) && BARE_NUMBER_ONLY.matches(nextTrim)
                     val shouldMerge = !eitherIsOption &&
-                        (!bothBareNumbers || gap <= maxH * 0.85f) &&
-                        gap <= maxH * 2.2f
+                        (!bothBareNumbers || gap <= maxH * 0.65f) &&
+                        gap <= maxH * 1.45f
                     if (shouldMerge) {
                         current.add(next)
                     } else {
@@ -414,10 +515,14 @@ internal class FrameOcrProcessor {
         private val FRACTION_TERM_REGEX = Regex("""^[+\-−]?\s*(?:[a-zA-Z0-9().^√π+\-−*\s]{1,18})$""")
 
         /**
-         * Reconstructs stacked fractions where numerator sits vertically above denominator
-         * (either separated by an OCR horizontal bar like "—" / "___" or tightly aligned).
+         * Reconstructs stacked fractions ONLY when an actual horizontal fraction bar sits between
+         * numerator and denominator and both operands pass [MathOcrValidator.isPlausibleStackedFraction].
+         * Eliminates false positives like fabricating `((547)/(25))` from vertically stacked unrelated numbers.
          */
-        internal fun extractStackedFractions(lines: List<Pair<String, Rect?>>): List<Pair<String, Rect?>> {
+        internal fun extractStackedFractions(
+            lines: List<Pair<String, Rect?>>,
+            confidences: Map<String, Float> = emptyMap()
+        ): List<Pair<String, Rect?>> {
             val boxed = lines.mapNotNull { (txt, box) ->
                 if (box == null || (box.bottom - box.top) <= 0 || (box.right - box.left) <= 0) null
                 else txt.trim() to box
@@ -448,22 +553,28 @@ internal class FrameOcrProcessor {
 
                     val avgH = (numH + denH) / 2.0f
                     val gap = denBox.top - numBox.bottom
-                    if (gap < -avgH * 0.2f || gap > avgH * 2.2f) continue
+                    if (gap < -avgH * 0.2f || gap > avgH * 2.0f) continue
 
                     val maxW = max(numW, denW).toFloat()
-                    if (abs(numCx - denCx) > maxW * 0.7f + avgH * 0.6f) continue
+                    if (abs(numCx - denCx) > maxW * 0.65f + avgH * 0.5f) continue
 
                     val hasBarBetween = boxed.any { (midText, midBox) ->
                         val midCy = (midBox.top + midBox.bottom) / 2
                         val midCx = (midBox.left + midBox.right) / 2
                         FRACTION_BAR_REGEX.matches(midText) &&
-                            midCy in numBox.top..denBox.bottom &&
-                            abs(midCx - (numCx + denCx) / 2) <= maxW + avgH
+                            midCy in numBox.bottom.minus(avgH.toInt() / 2)..denBox.top.plus(avgH.toInt() / 2) &&
+                            abs(midCx - (numCx + denCx) / 2) <= maxW + avgH * 0.6f
                     }
-                    // Require either explicit bar OR tight spacing with pure numbers/single-var tokens
-                    val tightEnoughWithoutBar = gap <= avgH * 1.15f &&
-                        numText.count { it == ' ' } <= 1 && denText.count { it == ' ' } <= 1
-                    if (hasBarBetween || tightEnoughWithoutBar) {
+                    val numConf = confidences[numText] ?: 0.72f
+                    val denConf = confidences[denText] ?: 0.72f
+                    if (MathOcrValidator.isPlausibleStackedFraction(
+                            numText = numText,
+                            denText = denText,
+                            hasHorizontalBarEvidence = hasBarBetween,
+                            numConfidence = numConf,
+                            denConfidence = denConf
+                        )
+                    ) {
                         val union = Rect(
                             min(numBox.left, denBox.left),
                             min(numBox.top, denBox.top),

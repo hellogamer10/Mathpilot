@@ -114,9 +114,9 @@ class MathPilotAccessibilityService : AccessibilityService() {
         overlayScreenRects: List<Rect> = emptyList()
     ): Boolean {
         if (!screenX.isFinite() || !screenY.isFinite() || screenX < 0f || screenY < 0f) return false
-        val dm = resources.displayMetrics
-        if (dm.widthPixels > 0 && dm.heightPixels > 0) {
-            if (screenX >= dm.widthPixels.toFloat() || screenY >= dm.heightPixels.toFloat()) {
+        val (screenW, screenH) = DisplayBoundsProvider.getScreenBounds(this)
+        if (screenW > 0 && screenH > 0) {
+            if (screenX >= screenW.toFloat() || screenY >= screenH.toFloat()) {
                 return false
             }
         }

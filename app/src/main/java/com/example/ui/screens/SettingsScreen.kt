@@ -66,6 +66,7 @@ fun SettingsScreen(
     onThemeModeChange: (ThemeMode) -> Unit,
     onScanIntervalChange: (Int) -> Unit,
     onOverlayEnabledChange: (Boolean) -> Unit,
+    onCoordinateDiagnosticsChange: (Boolean) -> Unit = {},
     onRequestOverlayPermission: () -> Unit,
     onToggleOverlayVisibilityNow: () -> Unit,
     onAutoSelectChange: (Boolean) -> Unit,
@@ -198,6 +199,13 @@ fun SettingsScreen(
                     checked = settings.overlayEnabled,
                     onCheckedChange = onOverlayEnabledChange,
                     testTag = "settings_overlay_switch"
+                )
+                SettingsSwitchRow(
+                    title = "Coordinate Diagnostics Mode",
+                    subtitle = "Show live overlay vs selection bounds, screen density, touch point, hitbox, and click callback status.",
+                    checked = settings.coordinateDiagnosticsEnabled,
+                    onCheckedChange = onCoordinateDiagnosticsChange,
+                    testTag = "settings_coord_diagnostics_switch"
                 )
 
                 Row(

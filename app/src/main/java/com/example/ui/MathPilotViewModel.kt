@@ -291,6 +291,11 @@ class MathPilotViewModel(application: Application) : AndroidViewModel(applicatio
         viewModelScope.launch { settingsRepo.setOverlayEnabled(enabled) }
     }
 
+    fun setCoordinateDiagnosticsEnabled(enabled: Boolean) {
+        com.example.scanner.CoordinateDiagnosticsState.setEnabled(enabled)
+        viewModelScope.launch { settingsRepo.setCoordinateDiagnosticsEnabled(enabled) }
+    }
+
     fun setHapticFeedbackEnabled(enabled: Boolean) {
         viewModelScope.launch { settingsRepo.setHapticFeedbackEnabled(enabled) }
     }

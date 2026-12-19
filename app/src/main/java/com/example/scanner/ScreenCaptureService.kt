@@ -58,6 +58,7 @@ class ScreenCaptureService : Service() {
 
     private lateinit var app: MathPilotApp
     private val frameProcessor = FrameOcrProcessor()
+    private val analysisController = ScreenAnalysisController()
     private var overlayController: FloatingOverlayController? = null
 
     private var mediaProjection: MediaProjection? = null
@@ -68,6 +69,7 @@ class ScreenCaptureService : Service() {
     private var activeSolveJob: Job? = null
     private var settingsJob: Job? = null
     private var snapshotJob: Job? = null
+    private var diagnosticsJob: Job? = null
 
     private var currentSettings = AppSettings()
     private var isPaused = false
@@ -84,7 +86,6 @@ class ScreenCaptureService : Service() {
     private var pendingAutoClickRetries: Int = 0
     private var pendingForceScan: Boolean = false
     private var lastOcrOutput: OcrExtractionOutput? = null
-    private var lastOcrOverlaySignature: String = ""
     private var selectionOverlayView: SelectionOverlayView? = null
     private var selectionOverlayAttached: Boolean = false
     private var selectionJob: Job? = null
@@ -99,8 +100,11 @@ class ScreenCaptureService : Service() {
         override fun onCapturedContentResize(width: Int, height: Int) {
             if (width > 0 && height > 0) {
                 mainHandler.post {
-                    displayWidth = width
-                    displayHeight = height
+                    // Always keep physical displayWidth/displayHeight authoritative for tap coordinates;
+                    // only resize the MediaProjection capture surface.
+                    val metrics = computeDisplayMetrics()
+                    displayWidth = metrics.rawWidth
+                    displayHeight = metrics.rawHeight
                     resizeCaptureSurface(width, height)
                 }
             }
@@ -129,10 +133,20 @@ class ScreenCaptureService : Service() {
         )
 
         selectionJob = serviceScope.launch {
-            SelectionZoneManager.activeZone.collectLatest { zone ->
+            SelectionController.activeZone.collectLatest { zone ->
                 app.scannerSessionRepository.updateSelectionMode(zone?.mode ?: SelectionMode.NONE)
                 frameProcessor.resetDeduplication()
+                SelectionController.snapshot(DisplayBoundsProvider.getScreenMetrics(this@ScreenCaptureService))
                 syncSelectionOverlayWindow()
+            }
+        }
+
+        diagnosticsJob = serviceScope.launch {
+            CoordinateDiagnosticsState.state.collectLatest { diag ->
+                selectionOverlayView?.updateDiagnostics(diag)
+                if (diag.enabled && selectionOverlayView == null && mediaProjection != null) {
+                    syncSelectionOverlayWindow()
+                }
             }
         }
 
@@ -140,8 +154,12 @@ class ScreenCaptureService : Service() {
             app.settingsRepository.settingsFlow.collectLatest { settings ->
                 val intervalChanged = currentSettings.scanIntervalSeconds != settings.scanIntervalSeconds
                 val modeChanged = currentSettings.offlineOnlyMode != settings.offlineOnlyMode
+                val diagChanged = currentSettings.coordinateDiagnosticsEnabled != settings.coordinateDiagnosticsEnabled
                 currentSettings = settings
                 app.aiProviderManager.refreshStates(settings)
+                if (diagChanged || CoordinateDiagnosticsState.enabled.value != settings.coordinateDiagnosticsEnabled) {
+                    CoordinateDiagnosticsState.setEnabled(settings.coordinateDiagnosticsEnabled)
+                }
 
                 val connected = NetworkConnectivityMonitor.isConnected(this@ScreenCaptureService)
                 app.scannerSessionRepository.setModeAndConnectivity(settings.offlineOnlyMode, connected)
@@ -161,6 +179,8 @@ class ScreenCaptureService : Service() {
                     overlayController?.hide()
                     removeSelectionOverlayWindow()
                     app.scannerSessionRepository.setOverlayVisible(false)
+                } else if (diagChanged) {
+                    syncSelectionOverlayWindow()
                 }
                 if (intervalChanged && mediaProjection != null && !isPaused) {
                     restartPeriodicLoop()
@@ -206,10 +226,11 @@ class ScreenCaptureService : Service() {
     }
 
     private fun syncSelectionOverlayWindow() {
-        val zone = SelectionZoneManager.getCurrentZone()
-        val drawMode = SelectionZoneManager.isDrawModeActive.value
-        val editMode = SelectionZoneManager.isEditModeActive.value
-        val shouldShow = (zone != null || drawMode || editMode) &&
+        val zone = SelectionController.getCurrentZone()
+        val drawMode = SelectionController.isDrawModeActive.value
+        val editMode = SelectionController.isEditModeActive.value
+        val diagEnabled = CoordinateDiagnosticsState.enabled.value
+        val shouldShow = (zone != null || drawMode || editMode || diagEnabled) &&
             currentSettings.overlayEnabled &&
             android.provider.Settings.canDrawOverlays(this)
 
@@ -236,39 +257,58 @@ class ScreenCaptureService : Service() {
             type,
             flags,
             PixelFormat.TRANSLUCENT
-        )
+        ).apply {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                layoutInDisplayCutoutMode =
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            }
+        }
 
         val existing = selectionOverlayView
+        val newlyAdded: Boolean
         if (existing == null) {
             val created = SelectionOverlayView(
                 context = this,
                 onModeChosen = { rect, sw, sh, mode ->
                     val currentFp = app.scannerSessionRepository.snapshot.value.latestResult?.fingerprint
-                    SelectionZoneManager.setZoneFromScreenRect(rect, sw, sh, mode, currentFp)
+                    SelectionController.setSelectionFromScreenRect(rect, sw, sh, mode, currentFp)
                     frameProcessor.resetDeduplication()
                     syncSelectionOverlayWindow()
                 },
                 onEditSaved = { rect, sw, sh ->
-                    SelectionZoneManager.updateZoneRect(rect, sw, sh)
-                    SelectionZoneManager.exitInteractiveModes()
+                    SelectionController.updateSelectionRect(rect, sw, sh)
+                    SelectionController.exitInteractiveModes()
                     frameProcessor.resetDeduplication()
                     syncSelectionOverlayWindow()
                 },
                 onCancelled = {
-                    SelectionZoneManager.exitInteractiveModes()
+                    SelectionController.exitInteractiveModes()
                     syncSelectionOverlayWindow()
                 }
             )
             created.updateState(zone, drawMode, editMode)
+            created.updateDiagnostics(CoordinateDiagnosticsState.state.value)
             selectionOverlayView = created
             selectionOverlayAttached = runCatching { wm.addView(created, lp); true }.getOrDefault(false)
+            newlyAdded = selectionOverlayAttached
         } else {
             existing.updateState(zone, drawMode, editMode)
+            existing.updateDiagnostics(CoordinateDiagnosticsState.state.value)
             if (selectionOverlayAttached) {
                 runCatching { wm.updateViewLayout(existing, lp) }
+                newlyAdded = false
             } else {
                 selectionOverlayAttached = runCatching { wm.addView(existing, lp); true }.getOrDefault(false)
+                newlyAdded = selectionOverlayAttached
             }
+        }
+
+        // CRITICAL Z-ORDER FIX:
+        // Whenever the selection/diagnostics window is added above the floating bar window,
+        // re-raise the interactive FloatingOverlayController strictly on TOP so taps on the
+        // bar buttons are never intercepted or obscured by a full-screen window above them.
+        if (newlyAdded && !interactive) {
+            overlayController?.bringToFrontInWindowManager()
         }
     }
 
@@ -451,23 +491,12 @@ class ScreenCaptureService : Service() {
     )
 
     private fun computeDisplayMetrics(): DisplaySizeMetrics {
-        val wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
-        val densityDpi = resources.displayMetrics.densityDpi
-        val rawW: Int
-        val rawH: Int
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            val bounds = wm.maximumWindowMetrics.bounds
-            rawW = bounds.width().coerceAtLeast(1)
-            rawH = bounds.height().coerceAtLeast(1)
-        } else {
-            val dm = android.util.DisplayMetrics()
-            @Suppress("DEPRECATION")
-            wm.defaultDisplay.getRealMetrics(dm)
-            rawW = dm.widthPixels.coerceAtLeast(1)
-            rawH = dm.heightPixels.coerceAtLeast(1)
-        }
-        val (bw, bh) = boundResolution(rawW, rawH)
-        return DisplaySizeMetrics(rawW, rawH, bw, bh, densityDpi)
+        val snap = DisplayBoundsProvider.getScreenMetrics(this)
+        val (bw, bh) = boundResolution(snap.rawWidthPx, snap.rawHeightPx)
+        CoordinateDiagnosticsState.updateScreenMetrics(
+            snap.copy(captureWidthPx = bw, captureHeightPx = bh)
+        )
+        return DisplaySizeMetrics(snap.rawWidthPx, snap.rawHeightPx, bw, bh, snap.densityDpi)
     }
 
     private fun boundResolution(w: Int, h: Int): Pair<Int, Int> {
@@ -578,14 +607,14 @@ class ScreenCaptureService : Service() {
                 if (image != null) return@repeat
             }
         }
-        val overlayRectsNow = overlayController?.getOverlayVisibleRectsOnScreen().orEmpty()
-        val currentOverlaySig = overlayRectsNow.joinToString("|") { it.toShortString() }
-        val activeZone = SelectionZoneManager.getCurrentZone()
+        val activeZone = SelectionController.getCurrentZone()
+        val screenMetrics = DisplayBoundsProvider.getScreenMetrics(this, captureWidth, captureHeight)
+        SelectionController.snapshot(screenMetrics)
 
-        // Never reuse stale cached OCR coordinates when the overlay moved or a fresh frame is required.
-        val canReuseCachedFrame = image == null && forceScan &&
-            lastOcrOutput != null &&
-            lastOcrOverlaySignature == currentOverlaySig
+        // Reuse the last captured frame on static quiz screens when the user taps Scan Now.
+        // Moving the overlay NEVER invalidates a cached screen frame because overlay position
+        // and OCR selection coordinates are completely independent.
+        val canReuseCachedFrame = image == null && forceScan && lastOcrOutput != null
         val cachedFallback = if (canReuseCachedFrame) lastOcrOutput else null
         if (image == null && cachedFallback == null) {
             if (forceScan) {
@@ -593,7 +622,7 @@ class ScreenCaptureService : Service() {
                     FloatingOverlayController.CTRL_SCAN_NOW,
                     "ACTION_SKIPPED",
                     consumed = true,
-                    detail = "no_image_or_stale_overlay_sig"
+                    detail = "no_image_available"
                 )
                 app.scannerSessionRepository.updateStatus(
                     if (isPaused) ScannerStatus.PAUSED else ScannerStatus.SCANNING,
@@ -610,12 +639,17 @@ class ScreenCaptureService : Service() {
             }
             val ocrOutput = if (image != null) {
                 val activeImage = image
-                val overlayBitmapRects = overlayController?.getOverlayVisibleRectsInBitmap(
+                val overlaySnapshot = OverlayBoundsSnapshot(
+                    rootBoundsScreen = overlayController?.getOverlayBoundsOnScreen(),
+                    visibleRectsScreen = overlayController?.getOverlayVisibleRectsOnScreen().orEmpty(),
+                    isVisible = overlayController?.rootContainer != null
+                )
+                val overlayBitmapRects = analysisController.mapOverlayScreenRectsToBitmap(
+                    overlayBounds = overlaySnapshot,
                     bitmapWidth = captureWidth,
                     bitmapHeight = captureHeight,
-                    screenWidth = displayWidth,
-                    screenHeight = displayHeight
-                ).orEmpty()
+                    metrics = screenMetrics
+                )
 
                 val fresh = withContext(Dispatchers.Default) {
                     frameProcessor.processImage(
@@ -627,7 +661,6 @@ class ScreenCaptureService : Service() {
                 }
                 if (!fresh.skippedDuplicate) {
                     lastOcrOutput = fresh
-                    lastOcrOverlaySignature = currentOverlaySig
                 }
                 fresh
             } else {
@@ -719,17 +752,29 @@ class ScreenCaptureService : Service() {
 
                     if (currentSettings.autoSelectAnswerEnabled && a11yConnected) {
                         val freshOverlayRects = overlayController?.getOverlayVisibleRectsOnScreen().orEmpty()
+                        val overlaySnap = OverlayBoundsSnapshot(
+                            rootBoundsScreen = overlayController?.getOverlayBoundsOnScreen(),
+                            visibleRectsScreen = freshOverlayRects,
+                            isVisible = overlayController?.rootContainer != null
+                        )
                         val metricsNow = computeDisplayMetrics()
+                        val analysisMetrics = ScreenMetricsSnapshot(
+                            rawWidthPx = metricsNow.rawWidth,
+                            rawHeightPx = metricsNow.rawHeight,
+                            captureWidthPx = ocrOutput.bitmapWidth,
+                            captureHeightPx = ocrOutput.bitmapHeight,
+                            density = resources.displayMetrics.density,
+                            densityDpi = metricsNow.densityDpi
+                        )
                         val match = withContext(Dispatchers.Default) {
-                            AnswerOptionFinder.findBestAnswerOption(
+                            analysisController.resolveAnswerTarget(
                                 solution = best.solution,
-                                questionBox = best.boundingBox,
+                                questionBoxInBitmap = best.boundingBox,
                                 tokens = ocrOutput.answerTokens,
                                 bitmapWidth = ocrOutput.bitmapWidth,
                                 bitmapHeight = ocrOutput.bitmapHeight,
-                                screenWidth = metricsNow.rawWidth,
-                                screenHeight = metricsNow.rawHeight,
-                                overlayScreenRects = freshOverlayRects
+                                metrics = analysisMetrics,
+                                overlayBounds = overlaySnap
                             )
                         }
 
@@ -748,19 +793,13 @@ class ScreenCaptureService : Service() {
                             }
                         }
 
+                        val questionScreenRect = analysisController.mapBitmapRectToScreen(
+                            bitmapRect = best.boundingBox,
+                            bitmapWidth = ocrOutput.bitmapWidth,
+                            bitmapHeight = ocrOutput.bitmapHeight,
+                            metrics = analysisMetrics
+                        )
                         if (selectedLabel == null) {
-                            val questionScreenRect = best.boundingBox?.let { qBox ->
-                                if (ocrOutput.bitmapWidth > 0 && ocrOutput.bitmapHeight > 0) {
-                                    val sx = metricsNow.rawWidth.toFloat() / ocrOutput.bitmapWidth.toFloat()
-                                    val sy = metricsNow.rawHeight.toFloat() / ocrOutput.bitmapHeight.toFloat()
-                                    Rect(
-                                        (qBox.left * sx).toInt(),
-                                        (qBox.top * sy).toInt(),
-                                        (qBox.right * sx).toInt(),
-                                        (qBox.bottom * sy).toInt()
-                                    )
-                                } else null
-                            }
                             val nodeLabel = AccessibilityServiceState.findAndClickAnswerNode(
                                 solution = best.solution,
                                 questionScreenRect = questionScreenRect,
@@ -774,6 +813,23 @@ class ScreenCaptureService : Service() {
                             }
                         }
 
+                        if (selectedLabel == null && pendingAutoClickRetries < 1) {
+                            // Perform one bounded real fallback retry without re-running API calls.
+                            pendingAutoClickRetries++
+                            delay(120L)
+                            val retryLabel = AccessibilityServiceState.findAndClickAnswerNode(
+                                solution = best.solution,
+                                questionScreenRect = questionScreenRect,
+                                overlayScreenRects = overlayController?.getOverlayVisibleRectsOnScreen().orEmpty()
+                            )
+                            if (retryLabel != null) {
+                                lastTapSignature = "${best.solution.interpretedExpression}=>retry:$retryLabel"
+                                lastTapAtMillis = System.currentTimeMillis()
+                                pendingAutoClickRetries = 0
+                                selectedLabel = retryLabel
+                            }
+                        }
+
                         if (selectedLabel != null) {
                             pendingAutoClickRetries = 0
                             if (currentSettings.autoCalculateFromStart) {
@@ -784,10 +840,6 @@ class ScreenCaptureService : Service() {
                             } else {
                                 app.scannerSessionRepository.publishSelectedOnly(selectedLabel)
                             }
-                        } else if (pendingAutoClickRetries < 1) {
-                            pendingAutoClickRetries++
-                            // Do NOT call resetDeduplication() blindly (would re-run API calls on static screens).
-                            return false
                         }
                     } else {
                         pendingAutoClickRetries = 0
@@ -981,6 +1033,7 @@ class ScreenCaptureService : Service() {
         settingsJob?.cancel()
         snapshotJob?.cancel()
         selectionJob?.cancel()
+        diagnosticsJob?.cancel()
         overlayController?.hide()
         removeSelectionOverlayWindow()
         releaseCaptureResources()

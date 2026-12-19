@@ -48,6 +48,7 @@ class SelectionOverlayView(
     private var anchorY = 0f
     private var lastMoveX = 0f
     private var lastMoveY = 0f
+    private var diagnosticsData: CoordinateDiagnosticsData? = null
 
     private val density = context.resources.displayMetrics.density
     private fun dp(v: Float): Float = v * density
@@ -88,6 +89,35 @@ class SelectionOverlayView(
         textSize = dp(10.5f)
         typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
     }
+    private val diagOverlayOutlinePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.parseColor("#38BDF8")
+        style = Paint.Style.STROKE
+        strokeWidth = dp(2f)
+        pathEffect = DashPathEffect(floatArrayOf(dp(6f), dp(4f)), 0f)
+    }
+    private val diagHitboxPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.parseColor("#F59E0B")
+        style = Paint.Style.STROKE
+        strokeWidth = dp(2f)
+    }
+    private val diagTouchPointPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.parseColor("#F43F5E")
+        style = Paint.Style.FILL
+    }
+    private val diagPanelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.argb(220, 15, 23, 42)
+        style = Paint.Style.FILL
+    }
+    private val diagTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.parseColor("#E2E8F0")
+        textSize = dp(9.5f)
+        typeface = Typeface.MONOSPACE
+    }
+    private val diagAccentTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.parseColor("#34D399")
+        textSize = dp(10f)
+        typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+    }
 
     private val drawSurface: View
     private val actionBar: LinearLayout
@@ -107,6 +137,7 @@ class SelectionOverlayView(
             override fun onDraw(canvas: Canvas) {
                 super.onDraw(canvas)
                 renderRectangle(canvas, width, height)
+                renderDiagnosticsOverlay(canvas, width, height)
             }
         }
         addView(drawSurface, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
@@ -229,6 +260,11 @@ class SelectionOverlayView(
         hintLabel.visibility = if (interactive) VISIBLE else GONE
         actionBar.visibility = if (interactive) VISIBLE else GONE
         syncActionButtons()
+        drawSurface.invalidate()
+    }
+
+    fun updateDiagnostics(data: CoordinateDiagnosticsData?) {
+        diagnosticsData = data?.takeIf { it.enabled }
         drawSurface.invalidate()
     }
 
@@ -409,6 +445,78 @@ class SelectionOverlayView(
         badgeBgPaint.color = color
         canvas.drawRoundRect(bx, by, bx + bw, by + bh, dp(4f), dp(4f), badgeBgPaint)
         canvas.drawText(label, bx + padH, by + bh - dp(4f), badgeTextPaint)
+    }
+
+    private fun renderDiagnosticsOverlay(canvas: Canvas, w: Int, h: Int) {
+        val diag = diagnosticsData ?: return
+        if (!diag.enabled || w <= 0 || h <= 0) return
+
+        // Outline overlay bounds distinctly in cyan dashes.
+        diag.overlayBounds.rootBoundsScreen?.let { ov ->
+            canvas.drawRect(ov.left.toFloat(), ov.top.toFloat(), ov.right.toFloat(), ov.bottom.toFloat(), diagOverlayOutlinePaint)
+            badgeBgPaint.color = Color.parseColor("#0284C7")
+            val lbl = "OVERLAY"
+            val lw = badgeTextPaint.measureText(lbl) + dp(8f)
+            val lh = dp(14f)
+            val ly = (ov.top - lh - dp(2f)).coerceAtLeast(0f)
+            canvas.drawRoundRect(ov.left.toFloat(), ly, ov.left + lw, ly + lh, dp(3f), dp(3f), badgeBgPaint)
+            canvas.drawText(lbl, ov.left + dp(4f), ly + lh - dp(3f), badgeTextPaint)
+        }
+
+        // Outline last pressed button hitbox in amber and touch coordinate dot in rose.
+        val lt = diag.lastTouch
+        lt.buttonHitboxScreen?.let { hb ->
+            canvas.drawRect(hb.left.toFloat(), hb.top.toFloat(), hb.right.toFloat(), hb.bottom.toFloat(), diagHitboxPaint)
+        }
+        if (lt.touchScreenX.isFinite() && lt.touchScreenY.isFinite()) {
+            canvas.drawCircle(lt.touchScreenX, lt.touchScreenY, dp(4.5f), diagTouchPointPaint)
+        }
+
+        // Compact non-interactive diagnostic readout positioned away from the bottom action bar.
+        val selStr = diag.selectionBounds.screenRect?.let {
+            "[${it.left},${it.top}-${it.right},${it.bottom}] ${diag.selectionBounds.mode.name}"
+        } ?: "NONE"
+        val ovStr = diag.overlayBounds.rootBoundsScreen?.let {
+            "[${it.left},${it.top}-${it.right},${it.bottom}]"
+        } ?: "HIDDEN"
+        val touchStr = if (lt.touchScreenX.isFinite() && lt.touchScreenY.isFinite()) {
+            "(${lt.touchScreenX.toInt()},${lt.touchScreenY.toInt()}) ${lt.controlId}"
+        } else {
+            "waiting"
+        }
+        val hitStr = lt.buttonHitboxScreen?.let {
+            "[${it.left},${it.top}-${it.right},${it.bottom}]"
+        } ?: "-"
+        val lines = listOf(
+            "COORDS: ${diag.relationshipLabel()}",
+            "OVL: $ovStr",
+            "SEL: $selStr",
+            "SCR: ${diag.screenMetrics.rawWidthPx}x${diag.screenMetrics.rawHeightPx} d=${"%.2f".format(diag.screenMetrics.density)} (${diag.screenMetrics.densityDpi}dpi)",
+            "TCH: $touchStr",
+            "HIT: $hitStr",
+            "EVT:${if (lt.eventReceived) "Y" else "N"} CB:${if (lt.callbackExecuted) "Y" else "N"} ACT:${lt.actionResult.ifBlank { "-" }}"
+        )
+
+        val lineH = dp(12.5f)
+        val pad = dp(6f)
+        val panelW = (w - dp(16f)).coerceAtMost(dp(320f))
+        val panelH = lines.size * lineH + pad * 2
+        val px = dp(8f)
+        val py = (h - panelH - dp(10f)).coerceAtLeast(dp(8f))
+        canvas.drawRoundRect(px, py, px + panelW, py + panelH, dp(6f), dp(6f), diagPanelPaint)
+
+        diagAccentTextPaint.color = if (diag.isOverlayOutsideSelection()) {
+            Color.parseColor("#34D399")
+        } else if (diag.selectionBounds.isActive && diag.overlayBounds.isVisible) {
+            Color.parseColor("#FBBF24")
+        } else {
+            Color.parseColor("#38BDF8")
+        }
+
+        lines.forEachIndexed { idx, text ->
+            val y = py + pad + (idx + 1) * lineH - dp(2.5f)
+            canvas.drawText(text, px + pad, y, if (idx == 0) diagAccentTextPaint else diagTextPaint)
+        }
     }
 
     companion object {

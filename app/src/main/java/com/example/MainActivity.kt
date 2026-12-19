@@ -533,6 +533,7 @@ fun MathPilotRoot(
                             onThemeModeChange = viewModel::setThemeMode,
                             onScanIntervalChange = viewModel::setScanIntervalSeconds,
                             onOverlayEnabledChange = viewModel::setOverlayEnabled,
+                            onCoordinateDiagnosticsChange = viewModel::setCoordinateDiagnosticsEnabled,
                             onRequestOverlayPermission = { openOverlayPermissionSettings() },
                             onToggleOverlayVisibilityNow = {
                                 val action = if (scannerSnapshot.isOverlayVisible) {

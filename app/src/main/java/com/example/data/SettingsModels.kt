@@ -30,5 +30,6 @@ data class AppSettings(
     val providerPriorityOrder: String = "WOLFRAM_ALPHA,GEMINI,GROQ,OPENROUTER",
     val autoFallbackEnabled: Boolean = true,
     val freeOnlyMode: Boolean = true,
-    val preferredProvider: String = "AUTO"
+    val preferredProvider: String = "AUTO",
+    val coordinateDiagnosticsEnabled: Boolean = false
 )

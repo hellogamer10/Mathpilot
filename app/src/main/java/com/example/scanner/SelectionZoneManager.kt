@@ -142,11 +142,11 @@ object SelectionZoneManager {
     private val _isEditModeActive = MutableStateFlow(false)
     val isEditModeActive: StateFlow<Boolean> = _isEditModeActive.asStateFlow()
 
-    private val _overlayPrefs = MutableStateFlow(OverlayUiPrefs())
-    val overlayPrefs: StateFlow<OverlayUiPrefs> = _overlayPrefs.asStateFlow()
+    val overlayPrefs: StateFlow<OverlayUiPrefs> get() = OverlayPositionStore.prefs
 
     fun attach(context: Context) {
         val ctx = context.applicationContext
+        OverlayPositionStore.attach(ctx)
         if (appContext != null) return
         appContext = ctx
         loadFromPrefs(ctx)
@@ -311,29 +311,15 @@ object SelectionZoneManager {
     }
 
     fun saveOverlayPosition(x: Int, y: Int) {
-        val updated = _overlayPrefs.value.copy(lastX = x, lastY = y)
-        _overlayPrefs.value = updated
-        appContext?.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)?.edit()
-            ?.putInt(KEY_OVERLAY_X, x)
-            ?.putInt(KEY_OVERLAY_Y, y)
-            ?.apply()
+        OverlayPositionStore.savePosition(x, y)
     }
 
     fun saveOverlayCollapsed(collapsed: Boolean) {
-        val updated = _overlayPrefs.value.copy(isCollapsed = collapsed)
-        _overlayPrefs.value = updated
-        appContext?.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)?.edit()
-            ?.putBoolean(KEY_COLLAPSED, collapsed)
-            ?.apply()
+        OverlayPositionStore.saveCollapsed(collapsed)
     }
 
     private fun loadFromPrefs(ctx: Context) {
         val prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val x = prefs.getInt(KEY_OVERLAY_X, Int.MIN_VALUE)
-        val y = prefs.getInt(KEY_OVERLAY_Y, Int.MIN_VALUE)
-        val collapsed = prefs.getBoolean(KEY_COLLAPSED, false)
-        _overlayPrefs.value = OverlayUiPrefs(lastX = x, lastY = y, isCollapsed = collapsed)
-
         val modeName = prefs.getString(KEY_MODE, SelectionMode.NONE.name) ?: SelectionMode.NONE.name
         val mode = runCatching { SelectionMode.valueOf(modeName) }.getOrDefault(SelectionMode.NONE)
         if (mode != SelectionMode.NONE) {
@@ -376,8 +362,8 @@ object SelectionZoneManager {
         _activeZone.value = null
         _isDrawModeActive.value = false
         _isEditModeActive.value = false
-        _overlayPrefs.value = OverlayUiPrefs()
         lastSelectButtonPressMs = -1L
-        appContext?.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)?.edit()?.clear()?.apply()
+        persistZone(null)
+        OverlayPositionStore.resetForTest()
     }
 }

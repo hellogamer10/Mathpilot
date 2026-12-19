@@ -159,8 +159,7 @@ object AnswerOptionFinder {
 
     private fun isInsideAnyOverlayRect(x: Int, y: Int, rects: List<Rect>): Boolean {
         for (rect in rects) {
-            val expanded = Rect(rect.left - 10, rect.top - 10, rect.right + 10, rect.bottom + 10)
-            if (expanded.contains(x, y)) return true
+            if (rect.contains(x, y)) return true
         }
         return false
     }

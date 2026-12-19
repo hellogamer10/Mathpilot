@@ -40,6 +40,7 @@ class SettingsRepository(private val context: Context) {
         val AUTO_FALLBACK_ENABLED = booleanPreferencesKey("auto_fallback_enabled")
         val FREE_ONLY_MODE = booleanPreferencesKey("free_only_mode")
         val PREFERRED_PROVIDER = stringPreferencesKey("preferred_provider")
+        val COORDINATE_DIAGNOSTICS = booleanPreferencesKey("coordinate_diagnostics_enabled")
     }
 
     val settingsFlow: Flow<AppSettings> = context.quizPilotDataStore.data.map { prefs ->
@@ -69,7 +70,8 @@ class SettingsRepository(private val context: Context) {
             providerPriorityOrder = prefs[Keys.PROVIDER_PRIORITY_ORDER] ?: "WOLFRAM_ALPHA,GEMINI,GROQ,OPENROUTER",
             autoFallbackEnabled = prefs[Keys.AUTO_FALLBACK_ENABLED] ?: true,
             freeOnlyMode = prefs[Keys.FREE_ONLY_MODE] ?: true,
-            preferredProvider = prefs[Keys.PREFERRED_PROVIDER] ?: "AUTO"
+            preferredProvider = prefs[Keys.PREFERRED_PROVIDER] ?: "AUTO",
+            coordinateDiagnosticsEnabled = prefs[Keys.COORDINATE_DIAGNOSTICS] ?: false
         )
     }
 
@@ -155,5 +157,9 @@ class SettingsRepository(private val context: Context) {
 
     suspend fun setPreferredProvider(provider: String) {
         context.quizPilotDataStore.edit { it[Keys.PREFERRED_PROVIDER] = provider.ifBlank { "AUTO" } }
+    }
+
+    suspend fun setCoordinateDiagnosticsEnabled(enabled: Boolean) {
+        context.quizPilotDataStore.edit { it[Keys.COORDINATE_DIAGNOSTICS] = enabled }
     }
 }

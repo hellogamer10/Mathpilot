@@ -16,8 +16,10 @@ android {
     applicationId = "com.aistudio.mathpilot.x9k4mq"
     minSdk = 25
     targetSdk = 36
-    versionCode = 1
-    versionName = "1.0"
+    val ciVersionCode = System.getenv("QUIZPILOT_VERSION_CODE")?.trim()?.toIntOrNull()
+    val ciVersionName = System.getenv("QUIZPILOT_VERSION_NAME")?.trim()?.takeIf { it.isNotEmpty() }
+    versionCode = ciVersionCode ?: 2
+    versionName = ciVersionName ?: "1.1"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 

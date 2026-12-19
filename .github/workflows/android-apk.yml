@@ -31,7 +31,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
-          fetch-depth: 2
+          fetch-depth: 10
 
       - name: Detect relevant source changes
         id: changes
@@ -42,13 +42,20 @@ jobs:
             echo "skip=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          if ! git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
+          BEFORE="${{ github.event.before }}"
+          BASE=""
+          if [ -n "$BEFORE" ] && [ "$BEFORE" != "0000000000000000000000000000000000000000" ] && git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
+            BASE="$BEFORE"
+          elif git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
+            BASE="HEAD~1"
+          fi
+          if [ -z "$BASE" ]; then
             echo "summary=Initial verified build" >> "$GITHUB_OUTPUT"
             echo "changed_count=0" >> "$GITHUB_OUTPUT"
             echo "skip=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          CHANGED=$(git diff --name-only HEAD~1 HEAD | grep -E '^(app/src/main/|app/build\.gradle\.kts$|build\.gradle\.kts$|settings\.gradle\.kts$|gradle/|gradle\.properties$|app/proguard-rules\.pro$|\.github/workflows/android-apk\.yml$)' || true)
+          CHANGED=$(git diff --name-only "$BASE" HEAD | grep -E '^(app/src/main/|app/build\.gradle\.kts$|build\.gradle\.kts$|settings\.gradle\.kts$|gradle/|gradle\.properties$|app/proguard-rules\.pro$|\.github/workflows/android-apk\.yml$)' || true)
           if [ -z "$CHANGED" ]; then
             echo "No relevant application source changes detected."
             echo "skip=true" >> "$GITHUB_OUTPUT"
@@ -59,6 +66,46 @@ jobs:
             echo "changed_count=${COUNT}" >> "$GITHUB_OUTPUT"
             echo "skip=false" >> "$GITHUB_OUTPUT"
           fi
+
+      - name: Resolve monotonic versionCode & versionName
+        id: version
+        if: steps.changes.outputs.skip != 'true'
+        run: |
+          python3 - <<'PY'
+          import json, os, re
+
+          gradle_text = open("app/build.gradle.kts", encoding="utf-8").read()
+          m_code = re.search(r"versionCode\s*=\s*(?:[a-zA-Z0-9_]+\s*\?:\s*)?(\d+)", gradle_text)
+          m_name = re.search(r'versionName\s*=\s*(?:[a-zA-Z0-9_]+\s*\?:\s*)?"([^"]+)"', gradle_text)
+          gradle_code = int(m_code.group(1)) if m_code else 1
+          gradle_name = m_name.group(1) if m_name else "1.0"
+
+          prev_code = 0
+          prev_commit = ""
+          if os.path.exists("update-manifest.json"):
+              try:
+                  manifest = json.load(open("update-manifest.json", encoding="utf-8"))
+                  prev_code = int(manifest.get("versionCode") or 0)
+                  prev_commit = str(manifest.get("commit") or "").strip()
+              except Exception:
+                  pass
+
+          sha = os.environ.get("GITHUB_SHA", "").strip()
+          if sha and prev_commit and sha == prev_commit:
+              effective_code = max(gradle_code, prev_code)
+              effective_name = gradle_name if effective_code == gradle_code else f"1.{max(0, effective_code - 1)}"
+          elif gradle_code <= prev_code:
+              effective_code = prev_code + 1
+              effective_name = f"1.{max(0, effective_code - 1)}"
+          else:
+              effective_code = gradle_code
+              effective_name = gradle_name
+
+          print(f"Resolved build version: v{effective_name} ({effective_code}); previous manifest was versionCode={prev_code} commit={prev_commit[:7]}")
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as envf:
+              envf.write(f"QUIZPILOT_VERSION_CODE={effective_code}\n")
+              envf.write(f"QUIZPILOT_VERSION_NAME={effective_name}\n")
+          PY
 
       - name: Set up JDK 21
         if: steps.changes.outputs.skip != 'true'
@@ -92,10 +139,10 @@ jobs:
             echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/quizpilot-upload.jks"
             echo "KEYSTORE_PATH=$RUNNER_TEMP/quizpilot-upload.jks" >> "$GITHUB_ENV"
             echo "mode=release" >> "$GITHUB_OUTPUT"
-            echo "Signing mode: release (using GitHub Actions release secrets)"
+            echo "Signing mode: release (using GitHub Actions upload keystore secrets)"
           else
-            echo "::warning::Release signing secrets (KEYSTORE_BASE64, STORE_PASSWORD, KEY_PASSWORD) are not set. Falling back to consistent debug.keystore build."
             echo "mode=debug" >> "$GITHUB_OUTPUT"
+            echo "Signing mode: debug (using consistent repository debug.keystore so updates install cleanly over existing builds)"
           fi
 
       - name: Ensure debug.keystore exists for unit tests & debugConfig signing
@@ -120,16 +167,20 @@ jobs:
         if: steps.changes.outputs.skip != 'true'
         run: ./gradlew :app:testDebugUnitTest --no-daemon --stacktrace
 
-      - name: Build signed release APK
-        if: steps.changes.outputs.skip != 'true' && steps.signing.outputs.mode == 'release'
+      - name: Build signed APK
+        if: steps.changes.outputs.skip != 'true'
         env:
+          SIGNING_MODE: ${{ steps.signing.outputs.mode }}
           STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
-        run: ./gradlew :app:assembleRelease --no-daemon --stacktrace
-
-      - name: Build signed debug APK (consistent debug.keystore)
-        if: steps.changes.outputs.skip != 'true' && steps.signing.outputs.mode == 'debug'
-        run: ./gradlew :app:assembleDebug --no-daemon --stacktrace
+        run: |
+          if [ "$SIGNING_MODE" = "release" ]; then
+            echo "Running :app:assembleRelease with upload keystore..."
+            ./gradlew :app:assembleRelease --no-daemon --stacktrace
+          else
+            echo "Running :app:assembleDebug with consistent repository debug.keystore..."
+            ./gradlew :app:assembleDebug --no-daemon --stacktrace
+          fi
 
       - name: Verify APK metadata, signature, package ZIP & compute checksums
         id: verify
@@ -162,7 +213,6 @@ jobs:
             echo "::error::Package mismatch: expected $EXPECTED_PKG, got $PKG"
             exit 1
           fi
-          # Verify versionCode strictly increased over previously published manifest (unless rebuilding same commit)
           if [ -f update-manifest.json ]; then
             PREV_CODE=$(python3 -c "import json; d=json.load(open('update-manifest.json')); print(d.get('versionCode', 0))")
             PREV_COMMIT=$(python3 -c "import json; d=json.load(open('update-manifest.json')); print(d.get('commit', ''))")
@@ -178,10 +228,8 @@ jobs:
           APK_FILENAME="QuizPilot-v${VER_NAME}-${SHORT_SHA}.apk"
           ZIP_NAME="QuizPilot-v${VER_NAME}-${SHORT_SHA}.zip"
           cp "$APK" "$RUNNER_TEMP/$APK_FILENAME"
-          # Package exactly ONE verified APK into the release ZIP archive
           rm -f "$RUNNER_TEMP/$ZIP_NAME"
           zip -j -9 "$RUNNER_TEMP/$ZIP_NAME" "$RUNNER_TEMP/$APK_FILENAME"
-          # Confirm ZIP contains EXACTLY ONE .apk entry
           python3 - "$RUNNER_TEMP/$ZIP_NAME" "$APK_FILENAME" <<'PY'
           import sys, zipfile
           zip_path, expected_apk = sys.argv[1], sys.argv[2]

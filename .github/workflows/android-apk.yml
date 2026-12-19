@@ -134,7 +134,7 @@ jobs:
         if: steps.changes.outputs.skip != 'true'
         uses: gradle/actions/setup-gradle@v4
 
-      - name: Resolve signing mode
+      - name: Resolve signing mode & restore persistent keystore
         id: signing
         if: steps.changes.outputs.skip != 'true'
         env:
@@ -142,35 +142,42 @@ jobs:
           STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
-          if [ -n "$KEYSTORE_BASE64" ] && [ -n "$STORE_PASSWORD" ] && [ -n "$KEY_PASSWORD" ]; then
-            echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/quizpilot-upload.jks"
-            echo "KEYSTORE_PATH=$RUNNER_TEMP/quizpilot-upload.jks" >> "$GITHUB_ENV"
-            echo "mode=release" >> "$GITHUB_OUTPUT"
-            echo "Signing mode: release (using GitHub Actions upload keystore secrets)"
-          else
-            echo "mode=debug" >> "$GITHUB_OUTPUT"
-            echo "Signing mode: debug (using consistent repository debug.keystore so updates install cleanly over existing builds)"
-          fi
-
-      - name: Restore persistent debug.keystore (never generate ephemeral key)
-        if: steps.changes.outputs.skip != 'true'
-        env:
-          SIGNING_MODE: ${{ steps.signing.outputs.mode }}
-        run: |
-          if [ ! -f debug.keystore ]; then
-            if [ -f debug.keystore.base64 ]; then
-              base64 -d debug.keystore.base64 > debug.keystore
-              echo "Restored persistent debug.keystore from debug.keystore.base64"
-            elif [ "$SIGNING_MODE" = "release" ]; then
-              echo "::warning::debug.keystore.base64 is absent; creating temporary debug.keystore ONLY for unit tests (release APK is signed by upload keystore secrets)."
-              keytool -genkeypair -noprompt -keystore debug.keystore \
-                -storepass android -alias androiddebugkey -keypass android \
-                -keyalg RSA -keysize 2048 -validity 10000 \
-                -dname "CN=Android Debug,O=Android,C=US"
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            TMP_KS="$RUNNER_TEMP/ci-provided.keystore"
+            printf '%s' "$KEYSTORE_BASE64" | tr -d '[:space:]' | base64 -d > "$TMP_KS"
+            if [ -n "$STORE_PASSWORD" ] && [ -n "$KEY_PASSWORD" ] && keytool -list -keystore "$TMP_KS" -storepass "$STORE_PASSWORD" -alias upload >/dev/null 2>&1; then
+              cp "$TMP_KS" "$RUNNER_TEMP/quizpilot-upload.jks"
+              rm -f "$TMP_KS"
+              echo "KEYSTORE_PATH=$RUNNER_TEMP/quizpilot-upload.jks" >> "$GITHUB_ENV"
+              echo "mode=release" >> "$GITHUB_OUTPUT"
+              echo "Signing mode: release (using GitHub Actions upload keystore secret with alias 'upload')"
+            elif keytool -list -keystore "$TMP_KS" -storepass "${STORE_PASSWORD:-android}" -alias androiddebugkey >/dev/null 2>&1; then
+              mv "$TMP_KS" debug.keystore
+              echo "mode=debug" >> "$GITHUB_OUTPUT"
+              echo "Signing mode: debug (restored persistent debug.keystore from KEYSTORE_BASE64 secret)"
             else
-              echo "::error::No persistent signing keystore found! Add debug.keystore.base64 (matching your installed app) or configure GitHub Actions secrets KEYSTORE_BASE64, STORE_PASSWORD, and KEY_PASSWORD. Refusing to generate a random ephemeral keystore because Android rejects updates signed with a different certificate."
+              rm -f "$TMP_KS"
+              echo "::error::KEYSTORE_BASE64 secret could not be opened. Expected either alias 'upload' (with STORE_PASSWORD + KEY_PASSWORD secrets) or alias 'androiddebugkey' (password 'android', matching debug.keystore.base64)."
               exit 1
             fi
+          elif [ -f debug.keystore ]; then
+            echo "mode=debug" >> "$GITHUB_OUTPUT"
+            echo "Signing mode: debug (using repository debug.keystore)"
+          elif [ -f debug.keystore.base64 ]; then
+            tr -d '[:space:]' < debug.keystore.base64 | base64 -d > debug.keystore
+            echo "mode=debug" >> "$GITHUB_OUTPUT"
+            echo "Signing mode: debug (restored from repository debug.keystore.base64)"
+          else
+            echo "::error::No persistent signing keystore found! Add GitHub Actions secret KEYSTORE_BASE64 (paste the contents of debug.keystore.base64 from your project root so updates match your installed app, OR set release secrets KEYSTORE_BASE64 + STORE_PASSWORD + KEY_PASSWORD for an upload keystore with alias 'upload'). Refusing to generate a random ephemeral keystore because Android rejects updates signed with a different certificate."
+            exit 1
+          fi
+
+          if [ ! -f debug.keystore ]; then
+            # Unit tests do not publish an APK; generate a local test-only debug.keystore ONLY when release signing is active
+            keytool -genkeypair -noprompt -keystore debug.keystore \
+              -storepass android -alias androiddebugkey -keypass android \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=Android Debug,O=Android,C=US"
           fi
 
       - name: Grant execute permission for gradlew
@@ -227,9 +234,15 @@ jobs:
           fi
           if [ -f update-manifest.json ] && [ "$ALLOW_SIGNING_CHANGE" != "true" ]; then
             PREV_CERT=$(python3 -c "import json; d=json.load(open('update-manifest.json')); print(str(d.get('signingCertificate','')).strip().lower().replace(':','').replace('-','').replace(' ',''))")
+            # Allow one-time migration off known broken ephemeral CI cert (run #21) onto a persistent keystore
+            LEGACY_EPHEMERAL_CERT="8887a0e1113d5f7c0a0a0a79255b680157820cc44711d5c07db36bd2f522b63a"
             if [ "${#PREV_CERT}" -eq 64 ] && [ "$CERT_SHA256" != "$PREV_CERT" ]; then
-              echo "::error::Signing certificate changed! Built APK cert ($CERT_SHA256) does not match previously published manifest cert ($PREV_CERT). Android cannot update existing installs across different keys. Restore the matching keystore, or re-run workflow_dispatch with allow_signing_change=true only for an intentional key migration."
-              exit 1
+              if [ "$PREV_CERT" = "$LEGACY_EPHEMERAL_CERT" ]; then
+                echo "Migrating manifest from broken ephemeral run #21 certificate ($PREV_CERT) to persistent certificate ($CERT_SHA256)."
+              else
+                echo "::error::Signing certificate changed! Built APK cert ($CERT_SHA256) does not match previously published manifest cert ($PREV_CERT). Android cannot update existing installs across different keys. Restore the matching keystore, or re-run workflow_dispatch with allow_signing_change=true only for an intentional key migration."
+                exit 1
+              fi
             fi
           fi
           BADGING=$("$AAPT2" dump badging "$APK")
@@ -354,4 +367,4 @@ jobs:
 
       - name: Cleanup temporary keystore
         if: always()
-        run: rm -f "$RUNNER_TEMP/quizpilot-upload.jks"
+        run: rm -f "$RUNNER_TEMP/quizpilot-upload.jks" "$RUNNER_TEMP/ci-provided.keystore"

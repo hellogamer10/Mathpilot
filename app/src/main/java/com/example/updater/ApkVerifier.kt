@@ -567,8 +567,9 @@ class AndroidApkArchiveInspector(private val context: Context) : ApkArchiveInspe
         }
 
         val blockDiag = ApkSigningBlockDiagnostics.inspect(apkFile)
+        val resolvedPackageName = pkgInfo.packageName.takeIf { it.isNotBlank() } ?: return null
         return InspectedApkInfo(
-            packageName = pkgInfo.packageName ?: return null,
+            packageName = resolvedPackageName,
             versionCode = versionCode,
             versionName = pkgInfo.versionName ?: "",
             signingCertSha256Set = activeCerts,

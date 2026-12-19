@@ -144,7 +144,31 @@ jobs:
         run: |
           if [ -n "$KEYSTORE_BASE64" ]; then
             TMP_KS="$RUNNER_TEMP/ci-provided.keystore"
-            printf '%s' "$KEYSTORE_BASE64" | tr -d '[:space:]' | base64 -d > "$TMP_KS"
+            python3 - "$TMP_KS" <<'PY'
+          import base64, binascii, os, re, sys
+          out_path = sys.argv[1]
+          raw = os.environ.get("KEYSTORE_BASE64", "")
+          cleaned = re.sub(r"\s+", "", raw).strip("\"'")
+          # Convert URL-safe base64 if used
+          cleaned = cleaned.replace("-", "+").replace("_", "/")
+          bad_chars = sorted(set(re.findall(r"[^A-Za-z0-9+/=]", cleaned)))
+          if bad_chars:
+              print(f"::error::KEYSTORE_BASE64 contains invalid non-base64 character(s) (cleaned length={len(cleaned)}). Re-copy only the base64 output without prompts or extra text.")
+              sys.exit(1)
+          cleaned = cleaned.rstrip("=")
+          if len(cleaned) < 200:
+              print(f"::error::KEYSTORE_BASE64 looks truncated (length={len(cleaned)} chars; a valid keystore is ~3,000-4,000 chars). Make sure you copied the complete string, not just the last wrapped line.")
+              sys.exit(1)
+          padded = cleaned + ("=" * ((-len(cleaned)) % 4))
+          try:
+              data = base64.b64decode(padded, validate=True)
+          except binascii.Error as ex:
+              print(f"::error::KEYSTORE_BASE64 could not be decoded ({ex}, cleaned length={len(cleaned)}). Re-export the base64 string without line corruption.")
+              sys.exit(1)
+          with open(out_path, "wb") as f:
+              f.write(data)
+          print(f"Decoded KEYSTORE_BASE64 ({len(data)} bytes)")
+          PY
             if [ -n "$STORE_PASSWORD" ] && [ -n "$KEY_PASSWORD" ] && keytool -list -keystore "$TMP_KS" -storepass "$STORE_PASSWORD" -alias upload >/dev/null 2>&1; then
               cp "$TMP_KS" "$RUNNER_TEMP/quizpilot-upload.jks"
               rm -f "$TMP_KS"
